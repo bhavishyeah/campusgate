@@ -130,6 +130,10 @@ export const limiters = {
   pushSubscribe: createLimiter({ max: 20, windowMs: 10 * MIN }),
   pushManage: createLimiter({ max: 60, windowMs: 10 * MIN }),
   pushTest: createLimiter({ max: 5, windowMs: 10 * MIN }),
+  // Notice board (keyed by userId).
+  noticePublish: createLimiter({ max: 20, windowMs: HOUR }),
+  noticePreview: createLimiter({ max: 60, windowMs: MIN }),
+  noticeUpload: createLimiter({ max: 30, windowMs: 10 * MIN }),
 };
 
 /** Test helper: clear every shared limiter. */

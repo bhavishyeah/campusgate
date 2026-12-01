@@ -15,6 +15,7 @@ const MODULES = [
   'inventory',
   'service_requests',
   'documents',
+  'notice_board',
 ];
 
 try {

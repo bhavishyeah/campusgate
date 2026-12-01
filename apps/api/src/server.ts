@@ -23,6 +23,8 @@ import { transportRoutes } from "./routes/transport.js";
 import { inventoryRoutes } from "./routes/inventory.js";
 import { serviceRequestsRoutes } from "./routes/service-requests.js";
 import { documentsRoutes } from "./routes/documents.js";
+import { noticesRoutes } from "./routes/notices.js";
+import { startNoticeScheduler, stopNoticeScheduler } from "./services/notices/scheduler.js";
 import { razorpayWebhookRoutes } from "./routes/razorpay-webhook.js";
 import { hodRoutes } from "./routes/hod.js";
 import { guardRoutes } from "./routes/guard.js";
@@ -93,6 +95,7 @@ await app.register(transportRoutes, { prefix: "/api/transport" });
 await app.register(inventoryRoutes, { prefix: "/api/inventory" });
 await app.register(serviceRequestsRoutes, { prefix: "/api/service-requests" });
 await app.register(documentsRoutes, { prefix: "/api/documents" });
+await app.register(noticesRoutes, { prefix: "/api/notices" });
 await app.register(razorpayWebhookRoutes, { prefix: "/api/webhooks" });
 await app.register(hodRoutes, { prefix: "/api/hod" });
 await app.register(guardRoutes, { prefix: "/api/guard" });
@@ -115,6 +118,7 @@ const host = process.env.HOST || "0.0.0.0";
 try {
   await app.listen({ port, host });
   app.log.info(`CAMPUSGATE API running on http://${host}:${port}`);
+  startNoticeScheduler(app.log);
 } catch (err) {
   app.log.error(err);
   process.exit(1);
@@ -122,6 +126,7 @@ try {
 
 // Let detached forgot-password sends finish on redeploy (Railway sends SIGTERM).
 process.once("SIGTERM", () => {
+  stopNoticeScheduler();
   const timeout = new Promise<void>((resolve) => setTimeout(resolve, 5000).unref());
   void Promise.race([Promise.all([drainBackground(), getPushDispatcher().drain()]), timeout])
     .then(() => app.close())
