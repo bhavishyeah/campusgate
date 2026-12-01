@@ -287,6 +287,11 @@ export interface SeededTenant {
   documentVersionId: string;
   documentAccessGrantId: string;
   documentAccessLogId: string;
+  // Notice board (3 tables). All three guard triggers forbid DELETE, so teardown
+  // deletes within a scoped trigger-disable.
+  noticeId: string;
+  noticeRecipientId: string;
+  noticeAttachmentId: string;
 }
 
 export const seeded: { A?: SeededTenant; B?: SeededTenant } = {};
@@ -457,6 +462,9 @@ async function seedTenant(key: "A" | "B"): Promise<SeededTenant> {
   const documentVersionId = id(`dver_${key}`);
   const documentAccessGrantId = id(`dgrant_${key}`);
   const documentAccessLogId = id(`dlog_${key}`);
+  const noticeId = id(`notice_${key}`);
+  const noticeRecipientId = id(`nrec_${key}`);
+  const noticeAttachmentId = id(`natt_${key}`);
 
   await adminClient.institution.create({
     data: {
@@ -1782,7 +1790,41 @@ async function seedTenant(key: "A" | "B"): Promise<SeededTenant> {
       action: "DOWNLOAD_URL_MINTED",
     },
   });
-
+  // Notice board: a PUBLISHED notice, one recipient row and one attachment row
+  // (storageKey is a STRING ONLY, no blob upload).
+  await adminClient.notice.create({
+    data: {
+      id: noticeId,
+      institutionId,
+      title: `${PREFIX}Notice ${key}`,
+      body: "Notice body",
+      priority: "NORMAL",
+      status: "PUBLISHED",
+      audience: { clauses: [{ type: "INSTITUTION" }] },
+      posterScope: "INSTITUTION",
+      postedByUserId: userId,
+      posterRoleKey: "ADMIN",
+      snapshotAt: new Date(),
+      publishedAt: new Date(),
+      recipientCount: 1,
+    },
+  });
+  await adminClient.noticeRecipient.create({
+    data: { id: noticeRecipientId, institutionId, noticeId, userId },
+  });
+  await adminClient.noticeAttachment.create({
+    data: {
+      id: noticeAttachmentId,
+      institutionId,
+      noticeId,
+      filename: `${PREFIX}file-${key}.pdf`,
+      contentType: "application/pdf",
+      sizeBytes: 11,
+      checksumSha256: "b".repeat(64),
+      storageKey: `notices/${institutionId}/${noticeId}/${noticeAttachmentId}`,
+      uploadedByUserId: userId,
+    },
+  });
   return {
     institutionId,
     departmentId,
@@ -1881,6 +1923,9 @@ async function seedTenant(key: "A" | "B"): Promise<SeededTenant> {
     documentVersionId,
     documentAccessGrantId,
     documentAccessLogId,
+    noticeId,
+    noticeRecipientId,
+    noticeAttachmentId,
   };
 }
 
@@ -1894,6 +1939,29 @@ export async function seedBothTenants(): Promise<void> {
 /** Delete exactly the ESCAPE_TEST_ rows, child-first to respect FKs. */
 export async function cleanup(): Promise<void> {
   const where = { institutionId: { startsWith: PREFIX } };
+  // Notice board tables FIRST (child -> parent). All three guard triggers forbid
+  // DELETE, so delete with them disabled for the duration of the delete.
+  const noticeGuardedTables = [
+    { table: "notice_recipients", trigger: "notice_recipients_guard" },
+    { table: "notice_attachments", trigger: "notice_attachments_guard" },
+    { table: "notices", trigger: "notices_guard" },
+  ];
+  for (const { table, trigger } of noticeGuardedTables) {
+    await withRetry(() =>
+      adminClient.$executeRawUnsafe(`ALTER TABLE "${table}" DISABLE TRIGGER "${trigger}"`),
+    );
+  }
+  try {
+    await withRetry(() => adminClient.noticeRecipient.deleteMany({ where }));
+    await withRetry(() => adminClient.noticeAttachment.deleteMany({ where }));
+    await withRetry(() => adminClient.notice.deleteMany({ where }));
+  } finally {
+    for (const { table, trigger } of noticeGuardedTables) {
+      await withRetry(() =>
+        adminClient.$executeRawUnsafe(`ALTER TABLE "${table}" ENABLE TRIGGER "${trigger}"`),
+      );
+    }
+  }
   // Phase-9.7 Document Management tables FIRST (child -> parent), BEFORE the
   // users / departments / institution deletes below (the composite FKs to
   // users/departments and the children's FKs to the document/policy are ON
@@ -2411,6 +2479,9 @@ export async function countRemainingTestRows(): Promise<number> {
   const counters: Array<() => Promise<number>> = [
     // Phase-9.7 Document Management tables (all six seeded + torn down here).
     // Counted SEQUENTIALLY (session-pooler client cap).
+    () => adminClient.noticeRecipient.count({ where }),
+    () => adminClient.noticeAttachment.count({ where }),
+    () => adminClient.notice.count({ where }),
     () => adminClient.documentAccessLog.count({ where }),
     () => adminClient.documentVersion.count({ where }),
     () => adminClient.documentAccessGrant.count({ where }),
@@ -2743,6 +2814,11 @@ export const RLS_TABLES = [
   "document_access_grants",
   "document_versions",
   "document_access_logs",
+  // Notice board: all three carry the default pair (the guards are column/transition
+  // guard triggers, not append-only policies).
+  "notices",
+  "notice_recipients",
+  "notice_attachments",
 ] as const;
 
 /**

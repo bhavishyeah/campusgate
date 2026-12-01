@@ -4258,7 +4258,140 @@ describe("Cross-tenant escape suite (real DB, RLS enforced)", () => {
     }
   }, 60_000);
 
-  it("4. HEADLINE: a deliberately buggy query that forgets the tenant filter still returns only A's rows", async () => {
+  // ─── Notice board tables (notices / notice_recipients / notice_attachments) ───
+  // Standard RLS pair + composite same-tenant FKs + guard triggers (no DELETE,
+  // frozen columns, receipt columns set once). No object storage is touched: the
+  // attachment row carries only a storageKey STRING.
+  it("3n1. notices read escape: A cannot see B's notice, recipient or attachment rows", async () => {
+    const A = seeded.A!;
+    const B = seeded.B!;
+    expect(await withTenant(A.institutionId, (tx) => tx.notice.findUnique({ where: { id: B.noticeId } }))).toBeNull();
+    expect(await withTenant(A.institutionId, (tx) => tx.noticeRecipient.findUnique({ where: { id: B.noticeRecipientId } }))).toBeNull();
+    expect(await withTenant(A.institutionId, (tx) => tx.noticeAttachment.findUnique({ where: { id: B.noticeAttachmentId } }))).toBeNull();
+    const own = await withTenant(A.institutionId, (tx) => tx.notice.findMany({}));
+    expect(own.some((r: { id: string }) => r.id === A.noticeId)).toBe(true);
+    expect(own.some((r: { id: string }) => r.id === B.noticeId)).toBe(false);
+    for (const r of own) expect(r.institutionId).toBe(A.institutionId);
+  }, 60_000);
+  it("3n2. notices spoofed-tenant insert: A cannot stamp institutionId = B", async () => {
+    const A = seeded.A!;
+    const B = seeded.B!;
+    await expect(
+      withTenant(A.institutionId, (tx) =>
+        tx.notice.create({
+          data: {
+            id: `${PREFIX}SPOOF_NOTICE`,
+            institutionId: B.institutionId, // spoof
+            title: `${PREFIX}spoof`,
+            body: "x",
+            audience: { clauses: [{ type: "INSTITUTION" }] },
+            posterScope: "INSTITUTION",
+            postedByUserId: B.userId,
+            posterRoleKey: "ADMIN",
+          },
+        }),
+      ),
+    ).rejects.toBeTruthy();
+    await expect(
+      withTenant(A.institutionId, (tx) =>
+        tx.noticeRecipient.create({
+          data: { id: `${PREFIX}SPOOF_NREC`, institutionId: B.institutionId, noticeId: B.noticeId, userId: B.userId },
+        }),
+      ),
+    ).rejects.toBeTruthy();
+  }, 60_000);
+  it("3n3. notices foreign-parent: A cannot hang a recipient or attachment on B's notice or user", async () => {
+    const A = seeded.A!;
+    const B = seeded.B!;
+    await expect(
+      withTenant(A.institutionId, (tx) =>
+        tx.noticeRecipient.create({
+          data: { id: `${PREFIX}FOREIGN_NREC`, institutionId: A.institutionId, noticeId: B.noticeId, userId: A.userId },
+        }),
+      ),
+    ).rejects.toBeTruthy();
+    await expect(
+      withTenant(A.institutionId, (tx) =>
+        tx.noticeRecipient.create({
+          data: { id: `${PREFIX}FOREIGN_NREC2`, institutionId: A.institutionId, noticeId: A.noticeId, userId: B.userId },
+        }),
+      ),
+    ).rejects.toBeTruthy();
+    await expect(
+      withTenant(A.institutionId, (tx) =>
+        tx.noticeAttachment.create({
+          data: {
+            id: `${PREFIX}FOREIGN_NATT`,
+            institutionId: A.institutionId,
+            noticeId: B.noticeId,
+            filename: "f.pdf",
+            contentType: "application/pdf",
+            sizeBytes: 1,
+            checksumSha256: "c".repeat(64),
+            storageKey: `notices/${A.institutionId}/foreign/att`,
+            uploadedByUserId: A.userId,
+          },
+        }),
+      ),
+    ).rejects.toBeTruthy();
+    await expect(
+      withTenant(A.institutionId, (tx) =>
+        tx.notice.create({
+          data: {
+            id: `${PREFIX}FOREIGN_NOTICE`,
+            institutionId: A.institutionId,
+            title: `${PREFIX}foreign`,
+            body: "x",
+            audience: { clauses: [{ type: "INSTITUTION" }] },
+            posterScope: "INSTITUTION",
+            postedByUserId: B.userId, // B's user under A's tenant
+            posterRoleKey: "ADMIN",
+          },
+        }),
+      ),
+    ).rejects.toBeTruthy();
+  }, 60_000);
+  it("3n4. notices fail-closed: unset / empty-string GUC yield zero rows", async () => {
+    const A = seeded.A!;
+    const unset = await appClient.notice.findMany({ where: { institutionId: { startsWith: PREFIX } } });
+    expect(unset.length).toBe(0);
+    const empty = await appClient.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SELECT set_config('app.current_institution_id', '', true)`);
+      const n = await tx.notice.findMany({ where: { institutionId: { startsWith: PREFIX } } });
+      const r = await tx.noticeRecipient.findMany({ where: { institutionId: { startsWith: PREFIX } } });
+      const a = await tx.noticeAttachment.findMany({ where: { institutionId: { startsWith: PREFIX } } });
+      return n.length + r.length + a.length;
+    });
+    expect(empty).toBe(0);
+    const aVisible = await withTenant(A.institutionId, (tx) => tx.noticeRecipient.findMany({}));
+    expect(aVisible.some((r: { id: string }) => r.id === A.noticeRecipientId)).toBe(true);
+  }, 60_000);
+  it("3n5. notice guards: no DELETE, receipt columns set once, frozen identity, illegal transitions refused", async () => {
+    const A = seeded.A!;
+    // DELETE is forbidden on all three tables (even for the owner role).
+    await expect(adminClient.notice.delete({ where: { id: A.noticeId } })).rejects.toBeTruthy();
+    await expect(withTenant(A.institutionId, (tx) => tx.noticeRecipient.delete({ where: { id: A.noticeRecipientId } }))).rejects.toBeTruthy();
+    await expect(withTenant(A.institutionId, (tx) => tx.noticeAttachment.delete({ where: { id: A.noticeAttachmentId } }))).rejects.toBeTruthy();
+    // receipt columns: NULL -> value is fine, value -> other value is refused.
+    const first = new Date("2030-01-01T00:00:00Z");
+    await withTenant(A.institutionId, (tx) => tx.noticeRecipient.update({ where: { id: A.noticeRecipientId }, data: { readAt: first } }));
+    await expect(
+      withTenant(A.institutionId, (tx) => tx.noticeRecipient.update({ where: { id: A.noticeRecipientId }, data: { readAt: new Date("2031-01-01T00:00:00Z") } })),
+    ).rejects.toBeTruthy();
+    // identity columns are frozen.
+    await expect(
+      withTenant(A.institutionId, (tx) => tx.notice.update({ where: { id: A.noticeId }, data: { postedByUserId: A.userId, posterRoleKey: "HOD" } })),
+    ).rejects.toBeTruthy();
+    // PUBLISHED -> DRAFT is not a legal transition; audience is frozen once published.
+    await expect(withTenant(A.institutionId, (tx) => tx.notice.update({ where: { id: A.noticeId }, data: { status: "DRAFT" } }))).rejects.toBeTruthy();
+    await expect(
+      withTenant(A.institutionId, (tx) => tx.notice.update({ where: { id: A.noticeId }, data: { priority: "EMERGENCY" } })),
+    ).rejects.toBeTruthy();
+    // attachments: only removedAt may be set, once.
+    await expect(
+      withTenant(A.institutionId, (tx) => tx.noticeAttachment.update({ where: { id: A.noticeAttachmentId }, data: { filename: "renamed.pdf" } })),
+    ).rejects.toBeTruthy();
+  }, 60_000);  it("4. HEADLINE: a deliberately buggy query that forgets the tenant filter still returns only A's rows", async () => {
     const A = seeded.A!;
     const B = seeded.B!;
 
