@@ -806,6 +806,44 @@ export const PERMISSIONS = [
     description: "Read the per-document access-log DETAIL ledger (GET /:id/access-log)",
   },
 
+  // notices.* — Notice board and circulars: targeted notices with attachments,
+  // scheduled publishing, expiry, pinning, read receipts and acknowledgement.
+  // Gated module (requireModuleActive("notice_board")) in addition to
+  // permission. The module registry key is `notice_board`; the permission and
+  // audit KEY prefix is `notices`. Posting SCOPE is never decided by these keys
+  // alone: the server re-derives the poster's real department / assigned
+  // sections from their records (services/notices/scope.ts).
+  {
+    key: "notices.view_own",
+    module: "notice_board",
+    description: "Read the notice board, open notices addressed to you, mark read, acknowledge, download attachments",
+  },
+  {
+    key: "notices.post.institution",
+    module: "notice_board",
+    description: "Post notices to any audience in the institution, including EMERGENCY priority",
+  },
+  {
+    key: "notices.post.department",
+    module: "notice_board",
+    description: "Post notices to audiences inside the poster's own department",
+  },
+  {
+    key: "notices.post.section",
+    module: "notice_board",
+    description: "Post notices to the class sections the poster is actively assigned to teach",
+  },
+  {
+    key: "notices.stats.view",
+    module: "notice_board",
+    description: "See delivery, read and acknowledgement stats and recipient lists of notices the caller posted",
+  },
+  {
+    key: "notices.manage",
+    module: "notice_board",
+    description: "See all notices, withdraw or pin any notice, view stats for any notice",
+  },
+
   // platform.* — SUPER_ADMIN only; NOT tenant permissions
   {
     key: "platform.institutions.manage",
@@ -869,6 +907,7 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "transport.view_own",
     "service_requests.request_own",
     "documents.download",
+    "notices.view_own",
   ],
   FACULTY: [
     "classes.view_own",
@@ -881,7 +920,10 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "documents.upload_own",
     "documents.view_own",
     "documents.download",
+    "notices.view_own",
     "documents.grants.manage",
+    "notices.post.section",
+    "notices.stats.view",
   ],
   // ACCOUNTANT — additive platform template role (FACULTY/LIBRARIAN/
   // ADMISSION_OFFICER precedent); fees-scoped ONLY (grants no exams/library/etc).
@@ -894,6 +936,7 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "fees.refund",
     "fees.adjust",
     "documents.download",
+    "notices.view_own",
   ],
   LIBRARIAN: [
     "library.books.view",
@@ -903,6 +946,7 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "library.reservations.manage",
     "library.fines.manage",
     "documents.download",
+    "notices.view_own",
   ],
   // WARDEN — additive platform template role (ACCOUNTANT/LIBRARIAN/
   // ADMISSION_OFFICER precedent); hostel-scoped ONLY. A warden runs the hostel
@@ -916,6 +960,7 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "hostel.maintenance.manage",
     "hostel.view",
     "documents.download",
+    "notices.view_own",
   ],
   ADMISSION_OFFICER: [
     "admissions.campaigns.manage",
@@ -925,6 +970,7 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "admissions.offers.manage",
     "admissions.enroll",
     "documents.download",
+    "notices.view_own",
   ],
   // APPLICANT is the external admissions applicant — NOT an internal tenant
   // member who would receive an internal document grant, so it is the ONLY role
@@ -942,11 +988,12 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "hr.reports.view",
     "hr.directory.view",
     "documents.download",
+    "notices.view_own",
   ],
   // EMPLOYEE — additive platform template role (design §3.3): the HR self-service
   // role bound to a user when their hr_employees row is created. Holds ONLY the
   // self-scope hr.view_own; never a staff .manage/.directory.view/.reports key.
-  EMPLOYEE: ["hr.view_own", "documents.download"],
+  EMPLOYEE: ["hr.view_own", "documents.download", "notices.view_own"],
   // TRANSPORT_MANAGER — additive platform template role (WARDEN/HR_MANAGER
   // precedent); transport-scoped ONLY. A transport manager runs transport end to
   // end within tenant (vehicles/drivers/routes, assignments, enrollment,
@@ -962,6 +1009,7 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "transport.maintenance.manage",
     "transport.view",
     "documents.download",
+    "notices.view_own",
   ],
   // INVENTORY_MANAGER — additive platform template role (WARDEN/HR_MANAGER/
   // TRANSPORT_MANAGER precedent); inventory-scoped ONLY. An inventory manager
@@ -982,6 +1030,7 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "inventory.view",
     "inventory.view_own",
     "documents.download",
+    "notices.view_own",
   ],
   // SERVICE_AGENT — additive platform template role (WARDEN/HR_MANAGER/
   // TRANSPORT_MANAGER/INVENTORY_MANAGER precedent); service-requests-scoped ONLY.
@@ -997,6 +1046,7 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "service_requests.requests.approve",
     "service_requests.view",
     "documents.download",
+    "notices.view_own",
   ],
   // DOCUMENT_MANAGER — additive platform template role (SERVICE_AGENT/
   // INVENTORY_MANAGER/WARDEN precedent); documents-scoped ONLY. A document
@@ -1009,6 +1059,7 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
   // administering any grant and seeing all docs.
   DOCUMENT_MANAGER: [
     "documents.download",
+    "notices.view_own",
     "documents.grants.manage",
     "documents.admin.view_all",
     "documents.retention.manage",
@@ -1023,6 +1074,7 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "campus_movement.emergency.view",
     "academics.view",
     "documents.download",
+    "notices.view_own",
   ],
   HOD: [
     "campus_movement.pass.view_department",
@@ -1059,6 +1111,9 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "faculty.teaching_history.manage",
     "faculty.directory.view",
     "documents.download",
+    "notices.view_own",
+    "notices.post.department",
+    "notices.stats.view",
   ],
   ADMIN: [
     "admin.users.view",
@@ -1159,6 +1214,10 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "service_requests.requests.approve",
     "service_requests.view",
     "documents.download",
+    "notices.view_own",
+    "notices.post.institution",
+    "notices.stats.view",
+    "notices.manage",
     "documents.grants.manage",
     "documents.admin.view_all",
     "documents.retention.manage",

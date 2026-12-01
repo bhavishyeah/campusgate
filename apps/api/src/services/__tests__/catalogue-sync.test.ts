@@ -44,6 +44,7 @@ const SEEDING_MIGRATION_DIRS = [
   "20270117000000_phase9_inventory",
   "20270124000000_phase9_service_requests",
   "20270131000000_phase9_documents",
+  "20270221000000_notice_board",
 ];
 
 function migrationSql(dir: string): string {

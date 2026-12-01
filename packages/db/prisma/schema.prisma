@@ -358,6 +358,9 @@ model Institution {
   documentVersions                  DocumentVersion[]
   documentAccessGrants              DocumentAccessGrant[]
   documentAccessLogs                DocumentAccessLog[]
+  notices                           Notice[]
+  noticeRecipients                  NoticeRecipient[]
+  noticeAttachments                 NoticeAttachment[]
 
   @@map("institutions")
 }
@@ -441,6 +444,9 @@ model User {
   accountTokens            AccountToken[]
   pushSubscriptions        PushSubscription[]
   notificationPreferences  NotificationPreference[]
+  noticesPosted            Notice[] @relation("NoticePostedBy")
+  noticeRecipients         NoticeRecipient[] @relation("NoticeRecipientUser")
+  noticeAttachmentsUploaded NoticeAttachment[] @relation("NoticeAttachmentUploadedBy")
 
   @@unique([id, institutionId])
   @@map("users")
@@ -4582,4 +4588,105 @@ enum DocumentAccessLevel {
 
 enum DocumentAccessAction {
   DOWNLOAD_URL_MINTED
+}
+
+// ─── Notice board and circulars (migration 20270221000000_notice_board) ───────
+// Three tenant-owned tables. The migration is the source of truth for the
+// composite same-tenant FKs ((institutionId, ...) -> users / notices), CHECKs,
+// RLS (ENABLE + FORCE, select/modify pair), the three guard triggers
+// (notices_guard, notice_recipients_guard, notice_attachments_guard) and the
+// guarded campass_app grants (SELECT, INSERT, UPDATE; no DELETE).
+enum NoticePriority {
+  NORMAL
+  IMPORTANT
+  EMERGENCY
+}
+enum NoticeStatus {
+  DRAFT
+  SCHEDULED
+  PUBLISHING
+  PUBLISHED
+  WITHDRAWN
+}
+enum NoticePosterScope {
+  INSTITUTION
+  DEPARTMENT
+  SECTION
+}
+model Notice {
+  id                 String            @id @default(cuid())
+  institutionId      String
+  institution        Institution       @relation(fields: [institutionId], references: [id])
+  title              String
+  body               String
+  priority           NoticePriority    @default(NORMAL)
+  requiresAck        Boolean           @default(false)
+  pinned             Boolean           @default(false)
+  status             NoticeStatus      @default(DRAFT)
+  publishAt          DateTime?
+  expiresAt          DateTime?
+  audience           Json
+  posterScope        NoticePosterScope
+  postedByUserId     String
+  postedBy           User              @relation("NoticePostedBy", fields: [postedByUserId], references: [id])
+  posterRoleKey      String
+  publishClaimedAt   DateTime?
+  publishClaimToken  String?           @db.Uuid
+  publishAttempts    Int               @default(0)
+  snapshotAt         DateTime?
+  publishedAt        DateTime?
+  fanoutDoneAt       DateTime?
+  recipientCount     Int?
+  failureReason      String?
+  editedAt           DateTime?
+  editCount          Int               @default(0)
+  withdrawnAt        DateTime?
+  withdrawnByUserId  String? // recorded actor id, NO FK
+  withdrawReason     String?
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+  recipients         NoticeRecipient[]
+  attachments        NoticeAttachment[]
+  @@unique([id, institutionId]) // anchors composite same-tenant FKs
+  @@index([institutionId, postedByUserId, createdAt])
+  @@map("notices")
+}
+model NoticeRecipient {
+  id             String      @id @default(cuid())
+  institutionId  String
+  institution    Institution @relation(fields: [institutionId], references: [id])
+  noticeId       String
+  notice         Notice      @relation(fields: [noticeId], references: [id])
+  userId         String
+  user           User        @relation("NoticeRecipientUser", fields: [userId], references: [id])
+  notificationId String? // recorded id, NO FK
+  deliveredAt    DateTime?
+  readAt         DateTime?
+  ackAt          DateTime?
+  createdAt      DateTime    @default(now())
+  @@unique([noticeId, userId])
+  @@unique([id, institutionId]) // anchors composite same-tenant FKs
+  @@index([institutionId, userId, noticeId])
+  @@index([noticeId, readAt])
+  @@map("notice_recipients")
+}
+model NoticeAttachment {
+  id               String      @id @default(cuid())
+  institutionId    String
+  institution      Institution @relation(fields: [institutionId], references: [id])
+  noticeId         String
+  notice           Notice      @relation(fields: [noticeId], references: [id])
+  filename         String
+  contentType      String
+  sizeBytes        Int
+  checksumSha256   String
+  storageKey       String
+  uploadedByUserId String
+  uploadedBy       User        @relation("NoticeAttachmentUploadedBy", fields: [uploadedByUserId], references: [id])
+  removedAt        DateTime?
+  createdAt        DateTime    @default(now())
+  @@unique([id, institutionId]) // anchors composite same-tenant FKs
+  @@unique([institutionId, storageKey])
+  @@index([institutionId, noticeId])
+  @@map("notice_attachments")
 }

@@ -342,6 +342,20 @@ export const AUDIT_ACTIONS = [
   { key: "documents.document.purge_requested", module: "documents", description: "Document marked for purge (-> PURGE_PENDING)" },
   { key: "documents.purged", module: "documents", description: "Document purged (every version blob deleted via adapter; -> PURGED terminal, metadata tombstone retained)" },
   { key: "documents.report.exported", module: "documents", description: "Document management report exported (XLSX)" },
+  // notices.* (10) — Notice board mutations (past-tense). No migration mirror
+  // (validated only in recordAuditEvent). The audit KEY prefix is `notices`; the
+  // module registry key is `notice_board`. DENIED decisions (posting-scope
+  // refusals) reuse the corresponding mutation key with result DENIED.
+  { key: "notices.notice.created", module: "notice_board", description: "Notice draft created" },
+  { key: "notices.notice.updated", module: "notice_board", description: "Notice edited (draft/scheduled fields, or a typo-level post-publish title/body fix, pin or expiry change)" },
+  { key: "notices.notice.scheduled", module: "notice_board", description: "Notice scheduled for a future publish time" },
+  { key: "notices.notice.unscheduled", module: "notice_board", description: "Scheduled notice returned to DRAFT" },
+  { key: "notices.notice.publish_requested", module: "notice_board", description: "Publish claimed; recipient snapshot and fan-out started" },
+  { key: "notices.notice.published", module: "notice_board", description: "Fan-out completed (recipient count recorded)" },
+  { key: "notices.notice.publish_failed", module: "notice_board", description: "Publishing failed or stalled (scope lost, empty audience, expiry, attempts exhausted)" },
+  { key: "notices.notice.withdrawn", module: "notice_board", description: "Notice withdrawn (hidden from boards; nothing further sent)" },
+  { key: "notices.attachment.added", module: "notice_board", description: "Attachment uploaded to a draft/scheduled notice" },
+  { key: "notices.attachment.removed", module: "notice_board", description: "Attachment removed from a draft/scheduled notice" },
 ] as const satisfies readonly AuditActionDef[];
 
 export type AuditActionKey = (typeof AUDIT_ACTIONS)[number]["key"];
