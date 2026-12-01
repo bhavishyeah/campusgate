@@ -36,14 +36,16 @@ describe("Cross-tenant escape suite (real DB, RLS enforced)", () => {
       withTenant: WithTenant;
     });
     await seedBothTenants();
-  }, 120_000);
+    // Seeding two full tenants over a slow or unstable link to the TEST project can
+    // exceed 2 minutes; a timeout mid-seed leaves partial rows that block the next run.
+  }, 600_000);
 
   afterAll(async () => {
     await cleanup();
     const remaining = await countRemainingTestRows();
     expect(remaining).toBe(0);
     await disconnect();
-  }, 120_000);
+  }, 600_000);
 
   it("1. read escape: tenant A cannot read tenant B's pass by id or via list", async () => {
     const A = seeded.A!;
