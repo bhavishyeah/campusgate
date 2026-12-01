@@ -95,3 +95,7 @@ The notice board and guardian phases call `notifyUsers`, which returns
 OneSignal adapter implements it and receives the same target (its token can live in
 `endpoint`, keys ignored). A provider keyed by user id would need a second method; that is
 not built.
+
+## Notices
+
+The notice board and circulars module sends through this foundation; see [notices.md](notices.md).

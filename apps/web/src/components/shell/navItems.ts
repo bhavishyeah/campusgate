@@ -1,4 +1,4 @@
-﻿import { Wallet, GraduationCap, Users, BookOpen, ClipboardList, FileCheck, Library, BookMarked, ClipboardCheck, FilePlus2, Contact, Briefcase, UserCircle, IdCard, Building2, BedDouble, BusFront, Bus, Boxes, PackageSearch, ListChecks, Megaphone, FileText, FolderOpen, Home, Inbox, Scan, LayoutDashboard, type LucideIcon } from "lucide-react";
+﻿import { Wallet, GraduationCap, Users, BookOpen, ClipboardList, FileCheck, Library, BookMarked, ClipboardCheck, FilePlus2, Contact, Briefcase, UserCircle, IdCard, Building2, BedDouble, BusFront, Bus, Boxes, PackageSearch, ListChecks, Megaphone, FileText, FolderOpen, Home, Inbox, Scan, LayoutDashboard, Newspaper, Send, type LucideIcon } from "lucide-react";
 import type { ModuleKey, PermissionKey } from "@campusgate/shared";
 import { canAny } from "@/lib/authz";
 import type { ModuleActiveStatus } from "@/features/modules/useModuleActive";
@@ -12,6 +12,15 @@ export interface NavItem {
 }
 
 export const NAV: NavItem[] = [
+  // ── Notice board — module-gated; every tenant role holds notices.view_own.
+  { href: "/notices", label: "Notices", icon: Newspaper, anyOf: ["notices.view_own"], module: "notice_board" },
+  {
+    href: "/notices/mine",
+    label: "My notices",
+    icon: Send,
+    anyOf: ["notices.post.institution", "notices.post.department", "notices.post.section", "notices.manage"],
+    module: "notice_board",
+  },
   {
     href: "/fees",
     label: "Fees",

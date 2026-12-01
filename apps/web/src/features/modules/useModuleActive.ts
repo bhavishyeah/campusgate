@@ -75,6 +75,9 @@ export function useModuleActive(moduleKey: ModuleKey): ModuleActiveStatus {
     else if (can("documents.view_own", permissions)) probePath = "/api/documents?pageSize=1";
     else if (can("documents.retention.manage", permissions)) probePath = "/api/documents/retention-policies";
   }
+  if (moduleKey === "notice_board") {
+    if (can("notices.view_own", permissions)) probePath = "/api/notices?pageSize=1";
+  }
   const query = useQuery<ModuleActiveStatus, never>({
     queryKey: ["module-active", moduleKey],
     enabled: probePath !== null,

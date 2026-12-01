@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
 vi.mock("@/lib/api", () => ({ api }));
 vi.mock("@/lib/socket", () => ({ onMessage: () => () => {} }));
-vi.mock("next/link", () => ({ default: ({ children, href }: any) => <a href={href}>{children}</a> }));
+vi.mock("next/link", () => ({ default: ({ children, href, onClick }: any) => <a href={href} onClick={onClick}>{children}</a> }));
 
 import { NotificationBell } from "@/components/NotificationBell";
 
@@ -31,6 +31,23 @@ async function open() {
   fireEvent.click(screen.getByLabelText("Notifications, 2 unread"));
   await screen.findByText("T1");
 }
+
+describe("NotificationBell notice rows", () => {
+  it("links notice.* rows to the notice and marks them read on click", async () => {
+    const notice: any = { ...item("9"), type: "notice.posted", data: { noticeId: "n-77" } };
+    api.get.mockImplementation(async (url: string) =>
+      url.includes("unread-count") ? { unreadCount: 1 } : list(1, [notice, item("2", true)]),
+    );
+    api.post.mockResolvedValue({ unreadCount: 0 });
+    render(<NotificationBell />);
+    fireEvent.click(await screen.findByLabelText("Notifications, 1 unread"));
+    const link = (await screen.findByText("T9")).closest("a")!;
+    expect(link.getAttribute("href")).toBe("/notices/n-77");
+    expect(screen.getByText("T2").closest("a")).toBeNull();
+    fireEvent.click(link);
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith("/api/notifications/9/read"));
+  });
+});
 
 describe("NotificationBell mark as read", () => {
   it("markRead posts to the item endpoint and takes the unread count from the server", async () => {

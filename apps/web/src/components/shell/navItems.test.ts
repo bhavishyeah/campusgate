@@ -19,6 +19,7 @@ function shellFor(role: string, status = active): string[] {
 
 // href -> permission its page's RouteGuard requires (self-service pages).
 const GUARD_OF: Record<string, PermissionKey> = {
+  "/notices": "notices.view_own",
   "/fees/me": "fees.view_own",
   "/exams": "exams.results.view_own", // redirects to /exams/my-results for view_own-only users
   "/library/my": "library.view_own",
@@ -54,8 +55,31 @@ describe("permission gating", () => {
     expect(out).toContain("/transport/me");
   });
 
-  it("GUARD has no module destinations", () => {
-    expect(hrefs(visibleNavItems(NAV, permsOf("GUARD"), active, "GUARD"))).toEqual([]);
+  it("GUARD's only module destination is the notice board", () => {
+    expect(hrefs(visibleNavItems(NAV, permsOf("GUARD"), active, "GUARD"))).toEqual(["/notices"]);
+  });
+  it("Notices leads the list and is hidden when the notice_board module is inactive", () => {
+    expect(NAV[0]?.href).toBe("/notices");
+    expect(NAV[1]?.href).toBe("/notices/mine");
+    const statusOf = (m: string) => (m === "notice_board" ? ("inactive" as const) : ("active" as const));
+    const out = hrefs(visibleNavItems(NAV, permsOf("ADMIN"), statusOf, "ADMIN"));
+    expect(out).not.toContain("/notices");
+    expect(out).not.toContain("/notices/mine");
+    expect(out).toContain("/fees");
+  });
+  it("My notices shows for posters and managers only", () => {
+    for (const role of ["ADMIN", "HOD", "FACULTY"]) {
+      expect(hrefs(visibleNavItems(NAV, permsOf(role), active, role))).toEqual(expect.arrayContaining(["/notices", "/notices/mine"]));
+    }
+    for (const role of ["STUDENT", "ACCOUNTANT", "LIBRARIAN"]) {
+      const out = hrefs(visibleNavItems(NAV, permsOf(role), active, role));
+      expect(out).toContain("/notices");
+      expect(out).not.toContain("/notices/mine");
+    }
+  });
+  it("no notices.view_own permission means no Notices link", () => {
+    const perms = permsOf("STUDENT").filter((p) => p !== "notices.view_own");
+    expect(hrefs(visibleNavItems(NAV, perms, active, "STUDENT"))).not.toContain("/notices");
   });
 
   it("HOD gets only links it holds keys for (no fees, no student self-service)", () => {
@@ -77,7 +101,7 @@ describe("AppShell Gate Pass entries", () => {
 
   it("HOD -> /hod, GUARD -> /guard, ADMIN -> /admin, each first", () => {
     expect(shellFor("HOD")[0]).toBe("/hod");
-    expect(shellFor("GUARD")).toEqual(["/guard"]);
+    expect(shellFor("GUARD")).toEqual(["/guard", "/notices"]);
     expect(shellFor("ADMIN")[0]).toBe("/admin");
   });
 

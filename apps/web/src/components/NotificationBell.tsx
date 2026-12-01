@@ -5,6 +5,7 @@ import Link from "next/link";
 import { Bell, Check, CheckCheck } from "lucide-react";
 import { api } from "@/lib/api";
 import { onMessage } from "@/lib/socket";
+import { noticeLinkFor } from "@/features/notices/labels";
 
 interface Notification {
   id: string;
@@ -219,21 +220,40 @@ export function NotificationBell({ variant = "light" }: { variant?: Variant }) {
                       }`}
                       aria-hidden="true"
                     />
-                    <div className="min-w-0 flex-1">
-                      <p
-                        className={`text-sm ${
-                          n.read
-                            ? "text-gray-700"
-                            : "text-gray-900 font-medium"
-                        }`}
-                      >
-                        {n.title}
-                      </p>
-                      <p className="text-xs text-gray-600 mt-0.5">{n.body}</p>
-                      <p className="text-xs text-gray-400 mt-1">
-                        {relativeTime(n.createdAt)}
-                      </p>
-                    </div>
+                    {(() => {
+                      const content = (
+                        <>
+                          <p
+                            className={`text-sm ${
+                              n.read
+                                ? "text-gray-700"
+                                : "text-gray-900 font-medium"
+                            }`}
+                          >
+                            {n.title}
+                          </p>
+                          <p className="text-xs text-gray-600 mt-0.5">{n.body}</p>
+                          <p className="text-xs text-gray-400 mt-1">
+                            {relativeTime(n.createdAt)}
+                          </p>
+                        </>
+                      );
+                      const href = noticeLinkFor(n.type, n.data);
+                      return href ? (
+                        <Link
+                          href={href}
+                          className="min-w-0 flex-1"
+                          onClick={() => {
+                            if (!n.read) markRead(n.id);
+                            setOpen(false);
+                          }}
+                        >
+                          {content}
+                        </Link>
+                      ) : (
+                        <div className="min-w-0 flex-1">{content}</div>
+                      );
+                    })()}
                     {!n.read && (
                       <button
                         onClick={() => markRead(n.id)}
