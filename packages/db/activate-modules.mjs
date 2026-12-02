@@ -16,6 +16,7 @@ const MODULES = [
   'service_requests',
   'documents',
   'notice_board',
+  'guardians',
 ];
 
 try {

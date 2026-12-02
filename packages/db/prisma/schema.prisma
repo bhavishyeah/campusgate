@@ -16,6 +16,7 @@ enum UserRole {
   GUARD
   ADMIN
   SUPER_ADMIN
+  GUARDIAN
 }
 
 enum AccountStatus {
@@ -361,6 +362,10 @@ model Institution {
   notices                           Notice[]
   noticeRecipients                  NoticeRecipient[]
   noticeAttachments                 NoticeAttachment[]
+  guardianProfiles                  GuardianProfile[]
+  guardianLinks                     GuardianLink[]
+  guardianSettings                  GuardianSettings?
+  guardianOverdueAlerts             GuardianOverdueAlert[]
 
   @@map("institutions")
 }
@@ -447,6 +452,11 @@ model User {
   noticesPosted            Notice[] @relation("NoticePostedBy")
   noticeRecipients         NoticeRecipient[] @relation("NoticeRecipientUser")
   noticeAttachmentsUploaded NoticeAttachment[] @relation("NoticeAttachmentUploadedBy")
+  guardianProfile          GuardianProfile?
+  guardianLinksAsGuardian  GuardianLink[] @relation("GuardianLinkGuardian")
+  guardianLinksCreated     GuardianLink[] @relation("GuardianLinkCreatedBy")
+  guardianLinksRevoked     GuardianLink[] @relation("GuardianLinkRevokedBy")
+  guardianSettingsUpdated  GuardianSettings[] @relation("GuardianSettingsUpdatedBy")
 
   @@unique([id, institutionId])
   @@map("users")
@@ -668,6 +678,7 @@ model StudentProfile {
   @@index([institutionId])
   @@index([institutionId, status])
   @@index([institutionId, programId])
+  guardianLinks GuardianLink[]
   @@map("student_profiles")
 }
 
@@ -874,6 +885,7 @@ model GatePass {
   @@index([studentId, status])
   @@index([status, createdAt])
   @@index([institutionId])
+  guardianOverdueAlert GuardianOverdueAlert?
   @@map("gate_passes")
 }
 
@@ -4689,4 +4701,81 @@ model NoticeAttachment {
   @@unique([institutionId, storageKey])
   @@index([institutionId, noticeId])
   @@map("notice_attachments")
+}
+
+// --- Guardians (migration 20270228000000_guardians) ---------------------------
+// Four tenant-owned tables. The migration is the source of truth for the
+// composite same-tenant FKs ((institutionId, ...) -> users / student_profiles /
+// gate_passes), the partial unique index guardian_links_active_guardian_student_key
+// ((guardianUserId, studentId) WHERE status = 'ACTIVE'), CHECKs, RLS (ENABLE +
+// FORCE, select/modify pair), the three guard triggers and the guarded campass_app
+// grants (SELECT, INSERT, UPDATE; no DELETE).
+enum GuardianLinkStatus {
+  ACTIVE
+  REVOKED
+}
+enum GuardianRelationship {
+  MOTHER
+  FATHER
+  LEGAL_GUARDIAN
+  SPOUSE
+  SIBLING
+  OTHER
+}
+model GuardianProfile {
+  id            String      @id @default(cuid())
+  institutionId String
+  institution   Institution @relation(fields: [institutionId], references: [id])
+  userId        String      @unique
+  user          User        @relation(fields: [userId], references: [id])
+  name          String
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+  @@unique([id, institutionId]) // anchors composite same-tenant FKs
+  @@map("guardian_profiles")
+}
+model GuardianLink {
+  id              String               @id @default(cuid())
+  institutionId   String
+  institution     Institution          @relation(fields: [institutionId], references: [id])
+  guardianUserId  String
+  guardian        User                 @relation("GuardianLinkGuardian", fields: [guardianUserId], references: [id])
+  studentId       String
+  student         StudentProfile       @relation(fields: [studentId], references: [id])
+  relationship    GuardianRelationship
+  status          GuardianLinkStatus   @default(ACTIVE)
+  createdByUserId String
+  createdBy       User                 @relation("GuardianLinkCreatedBy", fields: [createdByUserId], references: [id])
+  createdAt       DateTime             @default(now())
+  revokedAt       DateTime?
+  revokedByUserId String?
+  revokedBy       User?                @relation("GuardianLinkRevokedBy", fields: [revokedByUserId], references: [id])
+  revokeReason    String?
+  @@unique([id, institutionId]) // anchors composite same-tenant FKs
+  @@index([institutionId, studentId, status])
+  @@index([institutionId, guardianUserId, status])
+  @@map("guardian_links")
+}
+model GuardianSettings {
+  id                  String      @id @default(cuid())
+  institutionId       String      @unique
+  institution         Institution @relation(fields: [institutionId], references: [id])
+  shareAdultMovements Boolean     @default(false)
+  updatedByUserId     String?
+  updatedBy           User?       @relation("GuardianSettingsUpdatedBy", fields: [updatedByUserId], references: [id])
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+  @@map("guardian_settings")
+}
+model GuardianOverdueAlert {
+  id             String      @id @default(cuid())
+  institutionId  String
+  institution    Institution @relation(fields: [institutionId], references: [id])
+  passId         String      @unique
+  pass           GatePass    @relation(fields: [passId], references: [id])
+  claimedAt      DateTime    @default(now())
+  completedAt    DateTime?
+  recipientCount Int?
+  @@index([institutionId])
+  @@map("guardian_overdue_alerts")
 }

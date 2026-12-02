@@ -26,7 +26,8 @@ describe("notice catalogue", () => {
   it("gives view to every non-applicant tenant role and posting per the user decision", () => {
     for (const [role, perms] of Object.entries(ROLE_PERMISSIONS)) {
       const has = perms.includes("notices.view_own");
-      expect(has, role).toBe(role !== "APPLICANT" && role !== "SUPER_ADMIN");
+      // GUARDIAN is deliberately excluded: no notice can target a guardian in the guardians phase.
+      expect(has, role).toBe(role !== "APPLICANT" && role !== "SUPER_ADMIN" && role !== "GUARDIAN");
     }
     expect(ROLE_PERMISSIONS.ADMIN).toContain("notices.post.institution");
     expect(ROLE_PERMISSIONS.HOD).toContain("notices.post.department");

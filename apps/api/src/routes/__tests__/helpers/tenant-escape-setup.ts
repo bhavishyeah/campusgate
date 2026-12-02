@@ -292,6 +292,13 @@ export interface SeededTenant {
   noticeId: string;
   noticeRecipientId: string;
   noticeAttachmentId: string;
+  // Guardians (4 tables). links / settings / overdue_alerts carry guard triggers that
+  // forbid DELETE, so teardown deletes within a scoped trigger-disable.
+  guardianUserId: string;
+  guardianProfileId: string;
+  guardianLinkId: string;
+  guardianSettingsId: string;
+  guardianOverdueAlertId: string;
 }
 
 export const seeded: { A?: SeededTenant; B?: SeededTenant } = {};
@@ -465,6 +472,11 @@ async function seedTenant(key: "A" | "B"): Promise<SeededTenant> {
   const noticeId = id(`notice_${key}`);
   const noticeRecipientId = id(`nrec_${key}`);
   const noticeAttachmentId = id(`natt_${key}`);
+  const guardianUserId = id(`guser_${key}`);
+  const guardianProfileId = id(`gprof_${key}`);
+  const guardianLinkId = id(`glink_${key}`);
+  const guardianSettingsId = id(`gset_${key}`);
+  const guardianOverdueAlertId = id(`galert_${key}`);
 
   await adminClient.institution.create({
     data: {
@@ -1825,6 +1837,35 @@ async function seedTenant(key: "A" | "B"): Promise<SeededTenant> {
       uploadedByUserId: userId,
     },
   });
+  // Guardians: a GUARDIAN user + profile, one ACTIVE link to the seeded student,
+  // the tenant settings row and one overdue-alert claim row for the seeded pass.
+  await adminClient.user.create({
+    data: {
+      id: guardianUserId,
+      email: `${PREFIX.toLowerCase()}guardian_${key.toLowerCase()}@example.test`,
+      role: "GUARDIAN",
+      institutionId,
+    },
+  });
+  await adminClient.guardianProfile.create({
+    data: { id: guardianProfileId, institutionId, userId: guardianUserId, name: `${PREFIX}Guardian ${key}` },
+  });
+  await adminClient.guardianLink.create({
+    data: {
+      id: guardianLinkId,
+      institutionId,
+      guardianUserId,
+      studentId: studentProfileId,
+      relationship: "MOTHER",
+      createdByUserId: userId,
+    },
+  });
+  await adminClient.guardianSettings.create({
+    data: { id: guardianSettingsId, institutionId, shareAdultMovements: false, updatedByUserId: userId },
+  });
+  await adminClient.guardianOverdueAlert.create({
+    data: { id: guardianOverdueAlertId, institutionId, passId: gatePassId },
+  });
   return {
     institutionId,
     departmentId,
@@ -1926,6 +1967,11 @@ async function seedTenant(key: "A" | "B"): Promise<SeededTenant> {
     noticeId,
     noticeRecipientId,
     noticeAttachmentId,
+    guardianUserId,
+    guardianProfileId,
+    guardianLinkId,
+    guardianSettingsId,
+    guardianOverdueAlertId,
   };
 }
 
@@ -1939,7 +1985,32 @@ export async function seedBothTenants(): Promise<void> {
 /** Delete exactly the ESCAPE_TEST_ rows, child-first to respect FKs. */
 export async function cleanup(): Promise<void> {
   const where = { institutionId: { startsWith: PREFIX } };
-  // Notice board tables FIRST (child -> parent). All three guard triggers forbid
+  // Guardian tables FIRST (they reference users / student_profiles / gate_passes
+  // with ON DELETE RESTRICT). links / settings / overdue_alerts guard triggers
+  // forbid DELETE, so delete with them disabled for the duration of the delete.
+  const guardianGuardedTables = [
+    { table: "guardian_overdue_alerts", trigger: "guardian_overdue_alerts_guard" },
+    { table: "guardian_links", trigger: "guardian_links_guard" },
+    { table: "guardian_settings", trigger: "guardian_settings_guard" },
+  ];
+  for (const { table, trigger } of guardianGuardedTables) {
+    await withRetry(() =>
+      adminClient.$executeRawUnsafe(`ALTER TABLE "${table}" DISABLE TRIGGER "${trigger}"`),
+    );
+  }
+  try {
+    await withRetry(() => adminClient.guardianOverdueAlert.deleteMany({ where }));
+    await withRetry(() => adminClient.guardianLink.deleteMany({ where }));
+    await withRetry(() => adminClient.guardianSettings.deleteMany({ where }));
+    await withRetry(() => adminClient.guardianProfile.deleteMany({ where }));
+  } finally {
+    for (const { table, trigger } of guardianGuardedTables) {
+      await withRetry(() =>
+        adminClient.$executeRawUnsafe(`ALTER TABLE "${table}" ENABLE TRIGGER "${trigger}"`),
+      );
+    }
+  }
+  // Notice board tables (child -> parent). All three guard triggers forbid
   // DELETE, so delete with them disabled for the duration of the delete.
   const noticeGuardedTables = [
     { table: "notice_recipients", trigger: "notice_recipients_guard" },
@@ -2479,6 +2550,10 @@ export async function countRemainingTestRows(): Promise<number> {
   const counters: Array<() => Promise<number>> = [
     // Phase-9.7 Document Management tables (all six seeded + torn down here).
     // Counted SEQUENTIALLY (session-pooler client cap).
+    () => adminClient.guardianOverdueAlert.count({ where }),
+    () => adminClient.guardianLink.count({ where }),
+    () => adminClient.guardianSettings.count({ where }),
+    () => adminClient.guardianProfile.count({ where }),
     () => adminClient.noticeRecipient.count({ where }),
     () => adminClient.noticeAttachment.count({ where }),
     () => adminClient.notice.count({ where }),
@@ -2819,6 +2894,12 @@ export const RLS_TABLES = [
   "notices",
   "notice_recipients",
   "notice_attachments",
+  // Guardians: all four carry the default pair (guards are column/transition
+  // triggers, not append-only policies).
+  "guardian_profiles",
+  "guardian_links",
+  "guardian_settings",
+  "guardian_overdue_alerts",
 ] as const;
 
 /**

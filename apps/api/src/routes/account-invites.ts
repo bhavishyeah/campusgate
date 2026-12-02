@@ -55,7 +55,7 @@ export async function accountInviteRoutes(app: FastifyInstance) {
       !!target &&
       (kind === "student"
         ? target.role === "STUDENT" && !!target.studentProfile
-        : target.role !== "STUDENT" && target.role !== "SUPER_ADMIN");
+        : target.role !== "STUDENT" && target.role !== "SUPER_ADMIN" && target.role !== "GUARDIAN");
     if (!target || !roleOk || (await isPlatformAccount(privilegedPrisma as never, target))) {
       return reply.status(404).send({ error: "User not found" });
     }

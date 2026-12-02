@@ -356,6 +356,14 @@ export const AUDIT_ACTIONS = [
   { key: "notices.notice.withdrawn", module: "notice_board", description: "Notice withdrawn (hidden from boards; nothing further sent)" },
   { key: "notices.attachment.added", module: "notice_board", description: "Attachment uploaded to a draft/scheduled notice" },
   { key: "notices.attachment.removed", module: "notice_board", description: "Attachment removed from a draft/scheduled notice" },
+  // guardians.* (5) - Guardian link administration (past-tense). No migration
+  // mirror. Metadata never contains email or DOB. There is deliberately no
+  // link.denied action: an unknown or other-tenant studentId gets a plain 404.
+  { key: "guardians.link.created", module: "guardians", description: "Guardian linked to a student" },
+  { key: "guardians.link.revoked", module: "guardians", description: "Guardian link revoked" },
+  { key: "guardians.account.created", module: "guardians", description: "Guardian account created while adding a link" },
+  { key: "guardians.invite.sent", module: "guardians", description: "Guardian activation invite sent" },
+  { key: "guardians.setting.changed", module: "guardians", description: "Adult-student movement sharing setting changed (metadata from/to)" },
 ] as const satisfies readonly AuditActionDef[];
 
 export type AuditActionKey = (typeof AUDIT_ACTIONS)[number]["key"];

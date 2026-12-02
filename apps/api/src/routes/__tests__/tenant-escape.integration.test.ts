@@ -4393,7 +4393,168 @@ describe("Cross-tenant escape suite (real DB, RLS enforced)", () => {
     await expect(
       withTenant(A.institutionId, (tx) => tx.noticeAttachment.update({ where: { id: A.noticeAttachmentId }, data: { filename: "renamed.pdf" } })),
     ).rejects.toBeTruthy();
-  }, 60_000);  it("4. HEADLINE: a deliberately buggy query that forgets the tenant filter still returns only A's rows", async () => {
+  }, 60_000);
+
+  // ─── Guardians tables (guardian_profiles / guardian_links / guardian_settings /
+  // guardian_overdue_alerts) ───
+  // Standard RLS pair + composite same-tenant FKs + guard triggers (no DELETE,
+  // frozen identity, ACTIVE -> REVOKED once) + the partial unique active-link index.
+  it("3g1. guardians read escape: A cannot see B's profile, link, settings or overdue-alert rows", async () => {
+    const A = seeded.A!;
+    const B = seeded.B!;
+    expect(await withTenant(A.institutionId, (tx) => tx.guardianProfile.findUnique({ where: { id: B.guardianProfileId } }))).toBeNull();
+    expect(await withTenant(A.institutionId, (tx) => tx.guardianLink.findUnique({ where: { id: B.guardianLinkId } }))).toBeNull();
+    expect(await withTenant(A.institutionId, (tx) => tx.guardianSettings.findUnique({ where: { id: B.guardianSettingsId } }))).toBeNull();
+    expect(await withTenant(A.institutionId, (tx) => tx.guardianOverdueAlert.findUnique({ where: { id: B.guardianOverdueAlertId } }))).toBeNull();
+    const own = await withTenant(A.institutionId, (tx) => tx.guardianLink.findMany({}));
+    expect(own.some((r: { id: string }) => r.id === A.guardianLinkId)).toBe(true);
+    expect(own.some((r: { id: string }) => r.id === B.guardianLinkId)).toBe(false);
+    for (const r of own) expect(r.institutionId).toBe(A.institutionId);
+  }, 60_000);
+  it("3g2. guardians spoofed-tenant insert: A cannot stamp institutionId = B", async () => {
+    const A = seeded.A!;
+    const B = seeded.B!;
+    await expect(
+      withTenant(A.institutionId, (tx) =>
+        tx.guardianLink.create({
+          data: {
+            id: `${PREFIX}SPOOF_GLINK`,
+            institutionId: B.institutionId, // spoof
+            guardianUserId: B.guardianUserId,
+            studentId: B.studentProfileId,
+            relationship: "FATHER",
+            createdByUserId: B.userId,
+          },
+        }),
+      ),
+    ).rejects.toBeTruthy();
+    await expect(
+      withTenant(A.institutionId, (tx) =>
+        tx.guardianProfile.create({
+          data: { id: `${PREFIX}SPOOF_GPROF`, institutionId: B.institutionId, userId: B.guardianUserId, name: "x" },
+        }),
+      ),
+    ).rejects.toBeTruthy();
+  }, 60_000);
+  it("3g3. guardians foreign-parent: A cannot link B's student or user, or claim B's pass", async () => {
+    const A = seeded.A!;
+    const B = seeded.B!;
+    await expect(
+      withTenant(A.institutionId, (tx) =>
+        tx.guardianLink.create({
+          data: {
+            id: `${PREFIX}FOREIGN_GLINK`,
+            institutionId: A.institutionId,
+            guardianUserId: A.guardianUserId,
+            studentId: B.studentProfileId, // B's student under A's tenant
+            relationship: "FATHER",
+            createdByUserId: A.userId,
+          },
+        }),
+      ),
+    ).rejects.toBeTruthy();
+    await expect(
+      withTenant(A.institutionId, (tx) =>
+        tx.guardianLink.create({
+          data: {
+            id: `${PREFIX}FOREIGN_GLINK2`,
+            institutionId: A.institutionId,
+            guardianUserId: B.guardianUserId, // B's user under A's tenant
+            studentId: A.studentProfileId,
+            relationship: "FATHER",
+            createdByUserId: A.userId,
+          },
+        }),
+      ),
+    ).rejects.toBeTruthy();
+    await expect(
+      withTenant(A.institutionId, (tx) =>
+        tx.guardianOverdueAlert.create({
+          data: { id: `${PREFIX}FOREIGN_GALERT`, institutionId: A.institutionId, passId: B.gatePassId },
+        }),
+      ),
+    ).rejects.toBeTruthy();
+    await expect(
+      withTenant(A.institutionId, (tx) =>
+        tx.guardianProfile.create({
+          data: { id: `${PREFIX}FOREIGN_GPROF`, institutionId: A.institutionId, userId: B.guardianUserId, name: "x" },
+        }),
+      ),
+    ).rejects.toBeTruthy();
+  }, 60_000);
+  it("3g4. guardians fail-closed: unset / empty-string GUC yield zero rows", async () => {
+    const A = seeded.A!;
+    const unset = await appClient.guardianLink.findMany({ where: { institutionId: { startsWith: PREFIX } } });
+    expect(unset.length).toBe(0);
+    const empty = await appClient.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SELECT set_config('app.current_institution_id', '', true)`);
+      const p = await tx.guardianProfile.findMany({ where: { institutionId: { startsWith: PREFIX } } });
+      const l = await tx.guardianLink.findMany({ where: { institutionId: { startsWith: PREFIX } } });
+      const s = await tx.guardianSettings.findMany({ where: { institutionId: { startsWith: PREFIX } } });
+      const o = await tx.guardianOverdueAlert.findMany({ where: { institutionId: { startsWith: PREFIX } } });
+      return p.length + l.length + s.length + o.length;
+    });
+    expect(empty).toBe(0);
+    const aVisible = await withTenant(A.institutionId, (tx) => tx.guardianSettings.findMany({}));
+    expect(aVisible.some((r: { id: string }) => r.id === A.guardianSettingsId)).toBe(true);
+  }, 60_000);
+  it("3g5. guardian guards: no DELETE, frozen identity, one active link per pair, ACTIVE -> REVOKED once", async () => {
+    const A = seeded.A!;
+    // DELETE is forbidden on links / settings / overdue alerts (even for the owner role).
+    await expect(adminClient.guardianLink.delete({ where: { id: A.guardianLinkId } })).rejects.toBeTruthy();
+    await expect(adminClient.guardianSettings.delete({ where: { id: A.guardianSettingsId } })).rejects.toBeTruthy();
+    await expect(adminClient.guardianOverdueAlert.delete({ where: { id: A.guardianOverdueAlertId } })).rejects.toBeTruthy();
+    // campass_app holds no DELETE grant on any of the four tables.
+    await expect(withTenant(A.institutionId, (tx) => tx.guardianProfile.delete({ where: { id: A.guardianProfileId } }))).rejects.toBeTruthy();
+    // identity columns are frozen.
+    await expect(
+      withTenant(A.institutionId, (tx) => tx.guardianLink.update({ where: { id: A.guardianLinkId }, data: { relationship: "FATHER" } })),
+    ).rejects.toBeTruthy();
+    await expect(
+      withTenant(A.institutionId, (tx) => tx.guardianSettings.update({ where: { id: A.guardianSettingsId }, data: { institutionId: seeded.B!.institutionId } })),
+    ).rejects.toBeTruthy();
+    // a second ACTIVE link for the same (guardian, student) pair is refused (partial unique).
+    await expect(
+      withTenant(A.institutionId, (tx) =>
+        tx.guardianLink.create({
+          data: {
+            id: `${PREFIX}DUP_GLINK`,
+            institutionId: A.institutionId,
+            guardianUserId: A.guardianUserId,
+            studentId: A.studentProfileId,
+            relationship: "FATHER",
+            createdByUserId: A.userId,
+          },
+        }),
+      ),
+    ).rejects.toBeTruthy();
+    // a REVOKED state must carry revokedAt + revokedByUserId (CHECKs).
+    await expect(
+      withTenant(A.institutionId, (tx) => tx.guardianLink.update({ where: { id: A.guardianLinkId }, data: { status: "REVOKED" } })),
+    ).rejects.toBeTruthy();
+    // overdue-alert completion columns are set once.
+    await withTenant(A.institutionId, (tx) =>
+      tx.guardianOverdueAlert.update({ where: { id: A.guardianOverdueAlertId }, data: { completedAt: new Date("2030-01-01T00:00:00Z"), recipientCount: 1 } }),
+    );
+    await expect(
+      withTenant(A.institutionId, (tx) => tx.guardianOverdueAlert.update({ where: { id: A.guardianOverdueAlertId }, data: { recipientCount: 2 } })),
+    ).rejects.toBeTruthy();
+    // ACTIVE -> REVOKED works once and the revoked row is then frozen.
+    await withTenant(A.institutionId, (tx) =>
+      tx.guardianLink.update({
+        where: { id: A.guardianLinkId },
+        data: { status: "REVOKED", revokedAt: new Date("2030-01-01T00:00:00Z"), revokedByUserId: A.userId, revokeReason: "test" },
+      }),
+    );
+    await expect(
+      withTenant(A.institutionId, (tx) => tx.guardianLink.update({ where: { id: A.guardianLinkId }, data: { revokeReason: "changed" } })),
+    ).rejects.toBeTruthy();
+    await expect(
+      withTenant(A.institutionId, (tx) => tx.guardianLink.update({ where: { id: A.guardianLinkId }, data: { status: "ACTIVE", revokedAt: null, revokedByUserId: null } })),
+    ).rejects.toBeTruthy();
+  }, 60_000);
+
+  it("4. HEADLINE: a deliberately buggy query that forgets the tenant filter still returns only A's rows", async () => {
     const A = seeded.A!;
     const B = seeded.B!;
 

@@ -32,6 +32,7 @@ export const MODULES = [
   { key: "service_requests", name: "Service Requests", description: "Service requests management — predefined request types + data-driven forms, fixed enumerated lifecycle, assignment, approval gate, derived SLA, comments/activity ledger, feedback, reports (Phase 9.6)" },
   { key: "documents", name: "Document Management", description: "Document management — metadata + object-storage blobs, versions, access grants, signed-URL downloads, access ledger, retention/purge lifecycle, reports (Phase 9.7)" },
   { key: "notice_board", name: "Notice Board", description: "Notice board and circulars — targeted notices, attachments, scheduled publishing, expiry, pinning, read receipts, acknowledgement, instant push (Phase 10)" },
+  { key: "guardians", name: "Guardians", description: "Guardians (parents) - admin-managed student links, gate exit/return and overdue alerts, read-only portal" },
 ] as const satisfies readonly ModuleDef[];
 
 export type ModuleKey = (typeof MODULES)[number]["key"];
@@ -130,4 +131,7 @@ export const MODULE_DEPENDENCIES: Record<ModuleKey, readonly ModuleKey[]> = {
   // activation. Audience references are validated at operation time via
   // in-handler lookups, not by a gated-module activation edge.
   notice_board: [],
+  // guardians is foundational-not-gated (the notice_board precedent): only its
+  // own row must be ENTITLED->ACTIVE.
+  guardians: [],
 };

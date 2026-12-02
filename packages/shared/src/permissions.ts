@@ -843,6 +843,30 @@ export const PERMISSIONS = [
     module: "notice_board",
     description: "See all notices, withdraw or pin any notice, view stats for any notice",
   },
+  // guardians.* - Guardians (parents): admin-managed links between a student and
+  // a GUARDIAN account, gate-movement alerts and a read-only portal. Gated module
+  // (requireModuleActive("guardians")) in addition to permission. GUARDIAN holds
+  // guardians.view_own ONLY.
+  {
+    key: "guardians.view_own",
+    module: "guardians",
+    description: "Guardian: view the linked children's shared campus movement status and alerts",
+  },
+  {
+    key: "guardians.links.view_own",
+    module: "guardians",
+    description: "Student: see who is linked to you as a guardian (emails masked)",
+  },
+  {
+    key: "guardians.links.manage",
+    module: "guardians",
+    description: "Add, revoke and re-invite guardian links; list guardian accounts",
+  },
+  {
+    key: "guardians.settings.manage",
+    module: "guardians",
+    description: "Change whether movements of adult students are shared with their guardians",
+  },
 
   // platform.* — SUPER_ADMIN only; NOT tenant permissions
   {
@@ -891,6 +915,7 @@ export const PERMISSION_KEYS = PERMISSIONS.map((p) => p.key);
 // truth for the seed, the login resolver, and the catalogue-sync meta-test.
 export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
   STUDENT: [
+    "guardians.links.view_own",
     "campus_movement.pass.request",
     "campus_movement.pass.cancel",
     "campus_movement.pass.view_own",
@@ -1218,6 +1243,8 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "notices.post.institution",
     "notices.stats.view",
     "notices.manage",
+    "guardians.links.manage",
+    "guardians.settings.manage",
     "documents.grants.manage",
     "documents.admin.view_all",
     "documents.retention.manage",
@@ -1230,6 +1257,9 @@ export const ROLE_PERMISSIONS: Record<string, readonly PermissionKey[]> = {
     "campus_movement.analytics.view",
     "campus_movement.audit.view",
   ],
+  // GUARDIAN: additive platform template role (parent of a student). Holds no
+  // campus_movement.*, students.*, documents.*, fees, exam or notices keys.
+  GUARDIAN: ["guardians.view_own"],
   SUPER_ADMIN: [
     "platform.institutions.manage",
     "platform.analytics.view",
