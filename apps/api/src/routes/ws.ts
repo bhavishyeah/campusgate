@@ -5,6 +5,8 @@ import { privilegedPrisma } from "@campusgate/db";
 export interface ConnectionMeta {
   socket: WebSocket;
   institutionId: string;
+  /** Guardians get per-user messages only, never institution-wide broadcasts. */
+  isGuardian?: boolean;
 }
 
 const MAX_SOCKETS_PER_USER = 8;
@@ -102,7 +104,11 @@ export async function wsRoutes(app: FastifyInstance) {
         return;
       }
       // Register connection
-      const meta: ConnectionMeta = { socket, institutionId: user.institutionId };
+      const meta: ConnectionMeta = {
+        socket,
+        institutionId: user.institutionId,
+        isGuardian: user.role === "GUARDIAN",
+      };
       registerSocket(userId, meta);
       app.log.info(`WebSocket connected: ${userId}`);
       // Send welcome

@@ -249,6 +249,7 @@ export function broadcastToInstitution(
 ) {
   const payload = JSON.stringify(message);
   forEachInstitutionSocket(institutionId, (meta) => {
+    if (meta.isGuardian) return; // campus broadcasts are for people on campus
     try {
       meta.socket.send(payload);
     } catch {
@@ -269,7 +270,7 @@ export async function notifyInstitution(
   opts?: NotifyOptions,
 ) {
   const users = await db.user.findMany({
-    where: { institutionId, accountStatus: "ACTIVE" },
+    where: { institutionId, accountStatus: "ACTIVE", role: { not: "GUARDIAN" } },
     select: { id: true },
   });
   await notifyInSlices(institutionId, users.map((u) => u.id), payload, db, opts);

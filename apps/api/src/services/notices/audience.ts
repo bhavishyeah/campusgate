@@ -4,7 +4,7 @@ import type { NoticeAudience, NoticeAudienceClause } from "@campusgate/shared";
 /** Student statuses that receive notices (A4): APPLICANT, GRADUATED and WITHDRAWN do not. */
 export const RECIPIENT_STUDENT_STATUSES = ["ENROLLED", "ACTIVE", "ON_LEAVE", "SUSPENDED"] as const;
 const STUDENT_OK = [...RECIPIENT_STUDENT_STATUSES];
-const EXCLUDED_ROLE_KEYS = ["APPLICANT", "SUPER_ADMIN"];
+const EXCLUDED_ROLE_KEYS = ["APPLICANT", "SUPER_ADMIN", "GUARDIAN"];
 
 /**
  * One relational query per clause, unioned into a Set. No id lists go into the
@@ -33,7 +33,7 @@ async function resolveClause(
             NOT: { studentProfile: { is: { status: { notIn: STUDENT_OK } } } },
           },
           roles: {
-            some: { role: { key: clause.roles ? { in: clause.roles } : { notIn: EXCLUDED_ROLE_KEYS } } },
+            some: { role: { key: clause.roles ? { in: clause.roles.filter((r) => r !== "GUARDIAN") } : { notIn: EXCLUDED_ROLE_KEYS } } },
           },
         },
         select: { userId: true },

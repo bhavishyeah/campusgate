@@ -140,7 +140,7 @@ describe("helpers", () => {
   it("notifyInstitution notifies the ACTIVE audience", async () => {
     const db = fakeDb({ users: ["a", "b", "c"] });
     await notifyInstitution("inst-1", payload, db);
-    expect(db.user.findMany.mock.calls[0][0].where).toEqual({ institutionId: "inst-1", accountStatus: "ACTIVE" });
+    expect(db.user.findMany.mock.calls[0][0].where).toEqual({ institutionId: "inst-1", accountStatus: "ACTIVE", role: { not: "GUARDIAN" } });
     expect(db.notification.createManyAndReturn.mock.calls[0][0].data).toHaveLength(3);
   });
 
