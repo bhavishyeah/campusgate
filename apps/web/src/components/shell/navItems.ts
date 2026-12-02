@@ -1,4 +1,4 @@
-﻿import { Wallet, GraduationCap, Users, BookOpen, ClipboardList, FileCheck, Library, BookMarked, ClipboardCheck, FilePlus2, Contact, Briefcase, UserCircle, IdCard, Building2, BedDouble, BusFront, Bus, Boxes, PackageSearch, ListChecks, Megaphone, FileText, FolderOpen, Home, Inbox, Scan, LayoutDashboard, Newspaper, Send, type LucideIcon } from "lucide-react";
+﻿import { Wallet, GraduationCap, Users, BookOpen, ClipboardList, FileCheck, Library, BookMarked, ClipboardCheck, FilePlus2, Contact, Briefcase, UserCircle, IdCard, Building2, BedDouble, BusFront, Bus, Boxes, PackageSearch, ListChecks, Megaphone, FileText, FolderOpen, Home, Inbox, Scan, LayoutDashboard, Newspaper, Send, ShieldCheck, type LucideIcon } from "lucide-react";
 import type { ModuleKey, PermissionKey } from "@campusgate/shared";
 import { canAny } from "@/lib/authz";
 import type { ModuleActiveStatus } from "@/features/modules/useModuleActive";
@@ -128,6 +128,9 @@ export const NAV: NavItem[] = [
   // ── Documents — module-gated. Each anyOf holds only keys that open the target page.
   { href: "/documents", label: "Documents", icon: FileText, anyOf: ["documents.view_own", "documents.admin.view_all"], module: "documents" },
   { href: "/documents/retention-policies", label: "Document Admin", icon: FolderOpen, anyOf: ["documents.retention.manage"], module: "documents" },
+  // ── Guardians — module-gated, appended last. GUARDIAN holds no notices.view_own, so it gets no Notices item.
+  { href: "/guardian", label: "My Children", icon: Users, anyOf: ["guardians.view_own"], module: "guardians" },
+  { href: "/guardians", label: "Guardians", icon: ShieldCheck, anyOf: ["guardians.links.manage"], module: "guardians" },
 ];
 
 

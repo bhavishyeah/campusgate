@@ -204,4 +204,40 @@ describe("landingRoute", () => {
     // ACCOUNTANT carries the baseline documents.download yet stays on /fees.
     expect(landingRoute(["ACCOUNTANT"], ["fees.view", "documents.download"])).toBe("/fees");
   });
-});
+  // ── 3g. Guardians landing (APPEND-only; frozen map recorded from the code before 3g) ──
+  const FROZEN_LANDING: Record<string, string> = {
+    ACCOUNTANT: "/fees",
+    ADMIN: "/admin",
+    ADMISSION_OFFICER: "/admissions",
+    APPLICANT: "/admissions/my",
+    DOCUMENT_MANAGER: "/documents",
+    EMPLOYEE: "/hr/me",
+    FACULTY: "/faculty-mgmt/me",
+    GUARD: "/guard",
+    GUARDIAN: "/guardian",
+    HOD: "/hod",
+    HR_MANAGER: "/hr",
+    INVENTORY_MANAGER: "/inventory",
+    LIBRARIAN: "/library",
+    SERVICE_AGENT: "/service-requests",
+    STUDENT: "/student",
+    SUPER_ADMIN: "/platform",
+    TRANSPORT_MANAGER: "/transport",
+    WARDEN: "/hostel",
+  };
+  it("lands every template role exactly where it landed before, and GUARDIAN on /guardian", () => {
+    const actual: Record<string, string> = {};
+    for (const role of Object.keys(ROLE_PERMISSIONS).sort()) {
+      actual[role] = landingRoute([role], [...(ROLE_PERMISSIONS[role] ?? [])]);
+    }
+    expect(actual).toEqual(FROZEN_LANDING);
+  });
+  it("only the GUARDIAN template holds guardians.view_own", () => {
+    const holders = Object.keys(ROLE_PERMISSIONS).filter((r) => (ROLE_PERMISSIONS[r] ?? []).includes("guardians.view_own" as never));
+    expect(holders).toEqual(["GUARDIAN"]);
+  });
+  it("a mixed holder lands on the higher-priority permission, not /guardian", () => {
+    expect(landingRoute([], ["guardians.view_own", "fees.view_own"])).toBe("/fees/me");
+    expect(landingRoute(["PARENT"], ["guardians.view_own", "documents.view_own"])).toBe("/documents");
+    expect(landingRoute([], ["guardians.view_own"])).toBe("/guardian");
+  });});

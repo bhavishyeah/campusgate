@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
+import { MyGuardiansCard } from "@/components/guardians/MyGuardiansCard";
 
 interface ReliabilityScore {
   overall: number;
@@ -229,6 +230,8 @@ export default function StudentProfile() {
           </div>
         )}
       </div>
+
+      <MyGuardiansCard />
 
       {/* Active Sessions */}
       <SessionsSection />

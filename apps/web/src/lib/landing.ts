@@ -56,6 +56,8 @@ export function landingRoute(roles: string[], permissions: string[]): string {
   if (permissions.includes("documents.admin.view_all")) return "/documents";
   if (permissions.includes("documents.view_own")) return "/documents";
 
+  // 3g. Guardians (parents). Appended AFTER 3f; no earlier line is touched.
+  if (permissions.includes("guardians.view_own")) return "/guardian";
   // 4. Authenticated but no known landing.
   return "/app";
 }

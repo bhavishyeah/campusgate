@@ -78,6 +78,11 @@ export function useModuleActive(moduleKey: ModuleKey): ModuleActiveStatus {
   if (moduleKey === "notice_board") {
     if (can("notices.view_own", permissions)) probePath = "/api/notices?pageSize=1";
   }
+  if (moduleKey === "guardians") {
+    if (can("guardians.view_own", permissions)) probePath = "/api/guardians/me/children";
+    else if (can("guardians.links.manage", permissions)) probePath = "/api/guardians/summary";
+    else if (can("guardians.links.view_own", permissions)) probePath = "/api/guardians/me/guardians";
+  }
   const query = useQuery<ModuleActiveStatus, never>({
     queryKey: ["module-active", moduleKey],
     enabled: probePath !== null,

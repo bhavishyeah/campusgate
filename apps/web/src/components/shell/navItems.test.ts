@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { ROLE_PERMISSIONS, type PermissionKey } from "@campusgate/shared";
 import { GATE_PASS_NAV, NAV, visibleNavItems, type NavItem } from "./navItems";
+import { sheetNavItems } from "./mobileNav";
 import { landingRoute } from "@/lib/landing";
 
 const active = () => "active" as const;
@@ -129,5 +130,34 @@ describe("landing is unchanged by cross-linking", () => {
     expect(landingRoute(["HOD"], permsOf("HOD"))).toBe("/hod");
     expect(landingRoute(["GUARD"], permsOf("GUARD"))).toBe("/guard");
     expect(landingRoute(["ADMIN"], permsOf("ADMIN"))).toBe("/admin");
+  });
+});
+
+describe("guardians nav", () => {
+  it("GUARDIAN sees only My Children (no Notices), in the shell and the More sheet", () => {
+    expect(hrefs(visibleNavItems(NAV, permsOf("GUARDIAN"), active, "GUARDIAN"))).toEqual(["/guardian"]);
+    expect(shellFor("GUARDIAN")).toEqual(["/guardian"]);
+    expect(permsOf("GUARDIAN")).not.toContain("notices.view_own");
+  });
+  it("ADMIN sees Guardians; STUDENT, HOD, FACULTY and GUARD see neither guardian item", () => {
+    expect(hrefs(visibleNavItems(NAV, permsOf("ADMIN"), active, "ADMIN"))).toContain("/guardians");
+    expect(hrefs(visibleNavItems(NAV, permsOf("ADMIN"), active, "ADMIN"))).not.toContain("/guardian");
+    for (const role of ["STUDENT", "HOD", "FACULTY", "GUARD"]) {
+      const out = hrefs(visibleNavItems(NAV, permsOf(role), active, role));
+      expect(out).not.toContain("/guardian");
+      expect(out).not.toContain("/guardians");
+    }
+  });
+  it("both items are appended last and hidden when the guardians module is inactive", () => {
+    expect(hrefs(NAV.slice(-2))).toEqual(["/guardian", "/guardians"]);
+    expect(hrefs(visibleNavItems(NAV, permsOf("GUARDIAN"), inactive, "GUARDIAN"))).toEqual([]);
+    expect(hrefs(visibleNavItems(NAV, permsOf("ADMIN"), inactive, "ADMIN"))).not.toContain("/guardians");
+  });
+  it("the More sheet carries both items (parity with NAV)", () => {
+    for (const includeGatePass of [true, false]) {
+      const h = hrefs(sheetNavItems(includeGatePass));
+      expect(h).toContain("/guardian");
+      expect(h).toContain("/guardians");
+    }
   });
 });
