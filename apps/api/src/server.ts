@@ -26,6 +26,7 @@ import { documentsRoutes } from "./routes/documents.js";
 import { noticesRoutes } from "./routes/notices.js";
 import { guardiansRoutes } from "./routes/guardians.js";
 import { startNoticeScheduler, stopNoticeScheduler } from "./services/notices/scheduler.js";
+import { startGuardianOverdueScheduler, stopGuardianOverdueScheduler } from "./services/guardians/overdue-scheduler.js";
 import { razorpayWebhookRoutes } from "./routes/razorpay-webhook.js";
 import { hodRoutes } from "./routes/hod.js";
 import { guardRoutes } from "./routes/guard.js";
@@ -121,6 +122,7 @@ try {
   await app.listen({ port, host });
   app.log.info(`CAMPUSGATE API running on http://${host}:${port}`);
   startNoticeScheduler(app.log);
+  startGuardianOverdueScheduler(app.log);
 } catch (err) {
   app.log.error(err);
   process.exit(1);
@@ -129,6 +131,7 @@ try {
 // Let detached forgot-password sends finish on redeploy (Railway sends SIGTERM).
 process.once("SIGTERM", () => {
   stopNoticeScheduler();
+  stopGuardianOverdueScheduler();
   const timeout = new Promise<void>((resolve) => setTimeout(resolve, 5000).unref());
   void Promise.race([Promise.all([drainBackground(), getPushDispatcher().drain()]), timeout])
     .then(() => app.close())

@@ -13,6 +13,7 @@ import { ReliabilityEngine } from "../services/reliability-engine.js";
 import { getGuardInTenant } from "../services/authz.js";
 import { recordAuditEvent } from "../services/audit.js";
 import { notifyUser } from "../services/notifications.js";
+import { queueGuardianGateAlert } from "../services/guardians/alerts.js";
 import type { Prisma } from "@campusgate/db";
 
 export async function guardRoutes(app: FastifyInstance) {
@@ -530,6 +531,8 @@ export async function guardRoutes(app: FastifyInstance) {
       }
     })();
 
+    queueGuardianGateAlert({ institutionId, passId: parsed.data.passId, event: "EXIT", at: outcome.result.actualExit ?? new Date(), log: app.log });
+
     return reply.send({
       success: true,
       message: "Exit recorded successfully",
@@ -697,6 +700,8 @@ export async function guardRoutes(app: FastifyInstance) {
         app.log.error(err, "Failed to record reliability snapshot");
       }
     })();
+
+    queueGuardianGateAlert({ institutionId, passId: parsed.data.passId, event: "RETURN", at: outcome.result.actualReturn ?? new Date(), log: app.log });
 
     return reply.send({
       success: true,
