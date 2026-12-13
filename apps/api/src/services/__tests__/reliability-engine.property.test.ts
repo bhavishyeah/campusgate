@@ -380,7 +380,8 @@ describe('ReliabilityEngine - Property 16: Score improvement indicator', () => {
           const indicator = computeImprovementIndicator(scores);
           const currentScore = scores[scores.length - 1];
           const tenthAgoScore = scores[scores.length - 11];
-          const diff = currentScore - tenthAgoScore;
+          // Scores have 1-decimal precision; compare in whole tenths to avoid float error (0.7 - 0.2 = 0.4999...)
+          const diff = Math.round((currentScore - tenthAgoScore) * 10) / 10;
 
           if (diff >= 0.5) {
             expect(indicator).toBe(true);
@@ -391,6 +392,12 @@ describe('ReliabilityEngine - Property 16: Score improvement indicator', () => {
       ),
       { numRuns: 100 }
     );
+  });
+
+  it('regression: 0.2 -> 0.7 (seed 2082084113) counts as a 0.5 improvement despite float error', () => {
+    const scores = [0.2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.7];
+    expect(0.7 - 0.2).toBeLessThan(0.5); // raw float diff is 0.49999999999999994
+    expect(computeImprovementIndicator(scores)).toBe(true);
   });
 
   it('should be false when fewer than 11 snapshots exist', () => {
@@ -421,7 +428,8 @@ describe('ReliabilityEngine - Property 16: Score improvement indicator', () => {
           const scores = [baseScore, ...middleScores, currentScore];
 
           const indicator = computeImprovementIndicator(scores);
-          const diff = currentScore - baseScore;
+          // Scores have 1-decimal precision; compare in whole tenths to avoid float error (0.7 - 0.2 = 0.4999...)
+          const diff = Math.round((currentScore - baseScore) * 10) / 10;
 
           if (diff >= 0.5) {
             expect(indicator).toBe(true);
@@ -472,7 +480,8 @@ describe('ReliabilityEngine - Property 16: Score improvement indicator', () => {
           const scores = [baseScore, ...middleScores, currentScore];
 
           const indicator = computeImprovementIndicator(scores);
-          const diff = currentScore - baseScore;
+          // Scores have 1-decimal precision; compare in whole tenths to avoid float error (0.7 - 0.2 = 0.4999...)
+          const diff = Math.round((currentScore - baseScore) * 10) / 10;
 
           // Indicator depends only on first and last regardless of middle
           if (diff >= 0.5) {
