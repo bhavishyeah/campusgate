@@ -13,6 +13,7 @@ import { useAuthStore } from "@/stores/auth";
 import { connectSocket } from "@/lib/socket";
 import { NotificationBell } from "@/components/NotificationBell";
 import { PushPrompt } from "@/components/push/PushPrompt";
+import { InstallPrompt } from "@/components/push/InstallPrompt";
 import { MfaEnrollment } from "@/components/MfaEnrollment";
 /** Gate Pass home links first (visible only to their legacy role), then the module NAV. */
 const SHELL_NAV: NavItem[] = [...GATE_PASS_NAV, ...NAV];
@@ -100,7 +101,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         ))}
       </MobileTabBar>
       {/* Top bar */}
-      <header className="sticky top-0 z-40 bg-white border-b border-gray-200 px-4 py-2 flex items-center justify-between gap-3">
+      <header className="sticky top-0 z-40 bg-white border-b border-gray-200 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[calc(0.5rem+env(safe-area-inset-top))] pb-2 flex items-center justify-between gap-3">
         <span className="md:hidden font-bold text-primary-800">CAMPUSGATE</span>
         <span className="hidden md:block text-sm text-gray-500">Institution</span>
         <div className="flex items-center gap-3">
@@ -126,6 +127,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </header>
       {/* Main content */}
+      <InstallPrompt />
       <PushPrompt />
       <main className="p-4 md:p-8">{children}</main>
       <MfaEnrollment open={mfaOpen} onClose={() => setMfaOpen(false)} />

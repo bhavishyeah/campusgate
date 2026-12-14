@@ -9,6 +9,8 @@ export const metadata: Metadata = {
   title: "CAMPUSGATE",
   description: "Digital Campus Entry & Exit Management System",
   manifest: "/manifest.json",
+  icons: { icon: "/favicon.svg", apple: "/icons/apple-touch-icon.png" },
+  other: { "apple-mobile-web-app-capable": "yes" },
   appleWebApp: {
     capable: true,
     statusBarStyle: "default",
@@ -21,6 +23,7 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   maximumScale: 1,
+  viewportFit: "cover",
 };
 
 export default function RootLayout({
