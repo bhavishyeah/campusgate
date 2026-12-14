@@ -6,6 +6,7 @@ import { useAuthStore } from "@/stores/auth";
 import { connectSocket } from "@/lib/socket";
 import { NotificationBell } from "@/components/NotificationBell";
 import { PushPrompt } from "@/components/push/PushPrompt";
+import { InstallPrompt } from "@/components/push/InstallPrompt";
 import { Scan, Activity, LogOut } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -38,7 +39,7 @@ export default function GuardLayout({
   return (
     <div className="min-h-screen bg-gray-900 text-white">
       {/* Top bar */}
-      <header className="bg-gray-800 border-b border-gray-700 px-4 py-3 flex items-center justify-between">
+      <header className="bg-gray-800 border-b border-gray-700 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[calc(0.75rem+env(safe-area-inset-top))] pb-3 flex items-center justify-between">
         <div>
           <h1 className="text-lg font-bold">CAMPUSGATE</h1>
           <p className="text-xs text-gray-400">Guard Panel</p>
@@ -75,6 +76,7 @@ export default function GuardLayout({
         </div>
       </header>
       <PushPrompt />
+      <InstallPrompt />
 
       <main className="p-4">{children}</main>
     </div>
