@@ -15,7 +15,7 @@
     "@campusgate/db": "*",
     "@campusgate/shared": "*",
     "@fastify/cors": "^10.0.0",
-    "@fastify/jwt": "^9.0.0",
+    "@fastify/jwt": "^10.2.9",
     "@fastify/websocket": "^11.0.0",
     "@sentry/node": "11.14.0",
     "@types/bcrypt": "^5.0.2",
