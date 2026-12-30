@@ -248,4 +248,63 @@ describe("authenticate pipeline", () => {
     const res = await app.inject({ method: "GET", url: "/probe", headers: { authorization: `Bearer ${token}` } });
     expect(res.statusCode).toBe(500);
   });
+
+  describe("lastActiveAt throttle", () => {
+    const superUser = {
+      id: "u-super",
+      role: "SUPER_ADMIN",
+      institutionId: "inst-platform",
+      accountStatus: "ACTIVE",
+      institution: { status: "ACTIVE" },
+    };
+    const claims = {
+      userId: "u-super",
+      membershipId: null,
+      institutionId: "inst-platform",
+      roles: ["SUPER_ADMIN"],
+      permissions: [],
+      permissionsVersion: null,
+      role: "SUPER_ADMIN",
+      jti: "jti-1",
+    };
+    async function call(ageMs: number) {
+      const app = await makeApp();
+      mocked.user.findUnique.mockResolvedValue(superUser);
+      mocked.session.findFirst.mockResolvedValue({
+        id: "s1",
+        expiresAt: new Date(Date.now() + 3_600_000),
+        lastActiveAt: new Date(Date.now() - ageMs),
+      });
+      const token = sign(app, claims);
+      return app.inject({ method: "GET", url: "/probe", headers: { authorization: `Bearer ${token}` } });
+    }
+
+    it("does not write when lastActiveAt is recent (30s)", async () => {
+      const res = await call(30_000);
+      expect(res.statusCode).toBe(200);
+      expect(mocked.session.update).not.toHaveBeenCalled();
+    });
+
+    it("writes exactly once when lastActiveAt is old (120s)", async () => {
+      const res = await call(120_000);
+      expect(res.statusCode).toBe(200);
+      expect(mocked.session.update).toHaveBeenCalledTimes(1);
+    });
+
+    it("still returns 401 for a missing session and does not write", async () => {
+      const app = await makeApp();
+      mocked.session.findFirst.mockResolvedValue(null);
+      const token = sign(app, claims);
+      const res = await app.inject({ method: "GET", url: "/probe", headers: { authorization: `Bearer ${token}` } });
+      expect(res.statusCode).toBe(401);
+      expect(res.json()).toEqual({ error: "Session revoked or expired" });
+      expect(mocked.session.update).not.toHaveBeenCalled();
+    });
+
+    it("an update rejection does not fail the request", async () => {
+      mocked.session.update.mockRejectedValue(new Error("db down"));
+      const res = await call(120_000);
+      expect(res.statusCode).toBe(200);
+    });
+  });
 });

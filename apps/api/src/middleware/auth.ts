@@ -64,6 +64,9 @@ const SUPER_ADMIN_PERMISSIONS: string[] = [
   ...new Set(ROLE_PERMISSIONS.SUPER_ADMIN ?? []),
 ].sort();
 
+// Session lastActiveAt is refreshed at most once per this window (ms). Display-only; no authorisation effect.
+export const LAST_ACTIVE_THROTTLE_MS = 60_000;
+
 export async function authenticate(
   request: FastifyRequest,
   reply: FastifyReply
@@ -81,17 +84,22 @@ export async function authenticate(
   if (tokenUser.jti) {
     const session = await privilegedPrisma.session.findFirst({
       where: { jti: tokenUser.jti, revoked: false },
-      select: { id: true, expiresAt: true },
+      select: { id: true, expiresAt: true, lastActiveAt: true },
     });
 
     if (!session) {
       return reply.status(401).send({ error: "Session revoked or expired" });
     }
 
-    // Update lastActiveAt in background so it doesn't slow down requests
-    privilegedPrisma.session
-      .update({ where: { jti: tokenUser.jti }, data: { lastActiveAt: new Date() } })
-      .catch(() => {});
+    // Update lastActiveAt in the background so it doesn't slow down requests,
+    // and only when the stored value is older than the throttle window. The
+    // revoked/expired decision above never depends on lastActiveAt.
+    const last = session.lastActiveAt?.getTime();
+    if (last === undefined || Date.now() - last > LAST_ACTIVE_THROTTLE_MS) {
+      privilegedPrisma.session
+        .update({ where: { jti: tokenUser.jti }, data: { lastActiveAt: new Date() } })
+        .catch(() => {});
+    }
   }
 
   const dbUser = await privilegedPrisma.user.findUnique({
