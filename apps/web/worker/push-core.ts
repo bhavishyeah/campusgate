@@ -48,6 +48,34 @@ export function parsePushPayload(raw: string | null | undefined): ParsedPush {
   };
 }
 
+export const RECEIPT_DB = "campusgate-push";
+export const RECEIPT_STORE = "receipts";
+export const MAX_RECEIPTS = 30;
+
+export interface PushReceipt {
+  id: string;
+  serverTs: number;
+  receivedAt: number;
+  shownAt: number;
+}
+
+/** Test notifications use ids like "test-<n>"; they have no database row. */
+export function isTestId(id: string | null | undefined): boolean {
+  return typeof id === "string" && id.startsWith("test-");
+}
+
+/** Adds `nid` so the app can mark that notification read. Empty and test ids are left out. */
+export function withNotificationId(url: string, id: string | null | undefined): string {
+  if (!id || isTestId(id)) return url;
+  try {
+    const u = new URL(url);
+    u.searchParams.set("nid", id);
+    return u.href;
+  } catch {
+    return url;
+  }
+}
+
 /** Returns an absolute same-origin URL, or the origin root for anything else. */
 export function safeUrl(url: string | null | undefined, origin: string): string {
   const root = `${origin}/`;

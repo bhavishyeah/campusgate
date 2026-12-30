@@ -12,6 +12,8 @@ export type PushState =
 export interface PushConfig {
   enabled: boolean;
   publicKey: string | null;
+  /** First 12 hex chars of sha256(publicKey); null when push is disabled. */
+  keyId?: string | null;
 }
 
 export type EnableResult =
@@ -81,19 +83,26 @@ export interface ThisDeviceCheck {
   hasSubscription: boolean;
   /** Never sent anywhere except the authenticated status call; never rendered. */
   endpoint: string | null;
+  /** Whether the browser subscription uses the server's current key; null when unknown. */
+  keyMatches: boolean | null;
 }
 
 /** Read-only snapshot for the settings "This device" panel. Never prompts. */
-export async function getThisDeviceCheck(): Promise<ThisDeviceCheck> {
+export async function getThisDeviceCheck(publicKey?: string | null): Promise<ThisDeviceCheck> {
   const supported = pushApisPresent();
   const base = { supported, standalone: isStandalone() };
-  if (!supported) return { ...base, permission: "unsupported", hasSubscription: false, endpoint: null };
+  if (!supported) return { ...base, permission: "unsupported", hasSubscription: false, endpoint: null, keyMatches: null };
   try {
     const reg = await navigator.serviceWorker.getRegistration();
     const sub = await reg?.pushManager.getSubscription();
-    return { ...base, permission: Notification.permission, hasSubscription: !!sub, endpoint: sub?.endpoint ?? null };
+    let keyMatches: boolean | null = null;
+    if (sub && publicKey) {
+      const own = sub.options?.applicationServerKey;
+      keyMatches = own ? sameKey(own, urlBase64ToUint8Array(publicKey)) : null;
+    }
+    return { ...base, permission: Notification.permission, hasSubscription: !!sub, endpoint: sub?.endpoint ?? null, keyMatches };
   } catch {
-    return { ...base, permission: Notification.permission, hasSubscription: false, endpoint: null };
+    return { ...base, permission: Notification.permission, hasSubscription: false, endpoint: null, keyMatches: null };
   }
 }
 
@@ -129,6 +138,34 @@ function sameKey(a: ArrayBuffer | null | undefined, b: Uint8Array): boolean {
   if (!a) return false;
   const x = new Uint8Array(a);
   return x.length === b.length && x.every((v, i) => v === b[i]);
+}
+
+/**
+ * Replaces this device's subscription with a fresh one on the current key and
+ * registers it. Call from a click handler (subscribe may need a gesture).
+ */
+export async function resubscribeThisDevice(publicKey: string | null): Promise<EnableResult> {
+  if (!publicKey) return { ok: false, reason: "not-configured" };
+  if (!pushApisPresent()) return { ok: false, reason: "failed" };
+  if (Notification.permission === "denied") return { ok: false, reason: "denied" };
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const old = await reg.pushManager.getSubscription();
+    if (old) {
+      // Best effort: drop the old server row so it is not sent to again.
+      await api.post("/api/notifications/push/unsubscribe", { endpoint: old.endpoint }).catch(() => {});
+      await old.unsubscribe().catch(() => false);
+    }
+    const sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(publicKey) as BufferSource,
+    });
+    await postSubscription(sub);
+    return { ok: true };
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 503) return { ok: false, reason: "not-configured" };
+    return { ok: false, reason: "failed" };
+  }
 }
 
 /** Once per session, only when permission is already granted (never prompts). */

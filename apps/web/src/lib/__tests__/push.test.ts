@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { enablePush, getPushState, unsubscribeThisDevice, urlBase64ToUint8Array } from "@/lib/push";
+import { enablePush, getPushState, getThisDeviceCheck, resubscribeThisDevice, unsubscribeThisDevice, urlBase64ToUint8Array } from "@/lib/push";
+import { api } from "@/lib/api";
 import { useAuthStore } from "@/stores/auth";
 
 vi.mock("@/lib/api", () => ({
@@ -123,7 +124,7 @@ describe("logout wiring", () => {
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer tok-123");
   });
 
-  it("still unsubscribes locally when the server call fails", async () => {
+  it("still unsubscribes locally when the server call fails (logout)", async () => {
     const sub = { endpoint: "https://fcm.googleapis.com/x", unsubscribe: vi.fn(async () => true) };
     setNavigator({});
     (navigator as any).serviceWorker.getRegistration = vi.fn(async () => ({
@@ -132,5 +133,56 @@ describe("logout wiring", () => {
     vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("offline"); }));
     await unsubscribeThisDevice("tok");
     expect(sub.unsubscribe).toHaveBeenCalled();
+  });
+});
+
+describe("getThisDeviceCheck keyMatches", () => {
+  function withSubscription(key: number[] | null) {
+    setNavigator({ permission: "granted" });
+    const sub = { endpoint: "https://fcm.googleapis.com/x", options: { applicationServerKey: key ? new Uint8Array(key).buffer : null } };
+    (navigator as any).serviceWorker.getRegistration = vi.fn(async () => ({
+      pushManager: { getSubscription: async () => sub },
+    }));
+  }
+
+  it("is true when the subscription key equals the server key", async () => {
+    withSubscription([1, 2, 3]);
+    expect((await getThisDeviceCheck("AQID")).keyMatches).toBe(true);
+  });
+  it("is false when the subscription was made with another key", async () => {
+    withSubscription([9, 9, 9]);
+    expect((await getThisDeviceCheck("AQID")).keyMatches).toBe(false);
+  });
+  it("is null without a server key or without a subscription key", async () => {
+    withSubscription([1, 2, 3]);
+    expect((await getThisDeviceCheck()).keyMatches).toBeNull();
+    withSubscription(null);
+    expect((await getThisDeviceCheck("AQID")).keyMatches).toBeNull();
+  });
+});
+
+describe("resubscribeThisDevice", () => {
+  it("drops the old subscription, subscribes on the current key and registers it", async () => {
+    setNavigator({ permission: "granted" });
+    const old = { endpoint: "https://fcm.googleapis.com/old", unsubscribe: vi.fn(async () => true) };
+    const fresh = { toJSON: () => ({ endpoint: "https://fcm.googleapis.com/new", keys: { p256dh: "p", auth: "a" } }) };
+    const subscribe = vi.fn(async () => fresh);
+    (navigator as any).serviceWorker.ready = Promise.resolve({
+      pushManager: { getSubscription: async () => old, subscribe },
+    });
+    expect(await resubscribeThisDevice("AQID")).toEqual({ ok: true });
+    expect(api.post).toHaveBeenCalledWith("/api/notifications/push/unsubscribe", { endpoint: old.endpoint });
+    expect(old.unsubscribe).toHaveBeenCalled();
+    const arg = (subscribe.mock.calls[0] as unknown as [{ applicationServerKey: Uint8Array }])[0];
+    expect(Array.from(arg.applicationServerKey)).toEqual([1, 2, 3]);
+    expect(api.post).toHaveBeenCalledWith("/api/notifications/push/subscribe", {
+      endpoint: "https://fcm.googleapis.com/new",
+      keys: { p256dh: "p", auth: "a" },
+    });
+  });
+  it("refuses without a key or with denied permission", async () => {
+    setNavigator({ permission: "denied" });
+    expect(await resubscribeThisDevice(null)).toEqual({ ok: false, reason: "not-configured" });
+    expect(await resubscribeThisDevice("AQID")).toEqual({ ok: false, reason: "denied" });
   });
 });

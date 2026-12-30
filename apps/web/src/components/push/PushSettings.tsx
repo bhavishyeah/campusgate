@@ -7,12 +7,14 @@ import {
   fetchPushConfig,
   getPushState,
   getThisDeviceCheck,
+  resubscribeThisDevice,
   type PushConfig,
   type ThisDeviceCheck,
   type PushState,
 } from "@/lib/push";
 import { IOS_INSTALL_TEXT } from "@/components/push/PushPrompt";
 import { PUSH_DENIED_TEXT, PUSH_DISMISSED_TEXT } from "@/lib/pushText";
+import { onPushReceived, readPushReceipts, type PushReceipt } from "@/lib/pushReceipts";
 
 interface Device {
   id: string;
@@ -27,10 +29,39 @@ interface ServerStatus {
   failing: boolean;
 }
 
+type TestStatus = "sent" | "gone" | "retry" | "rejected" | "unauthorized";
+
+interface TestDevice {
+  id: string;
+  deviceLabel: string | null;
+  result: "sent" | "failed" | "removed";
+  status?: TestStatus;
+  statusCode?: number | null;
+  host?: string | null;
+  sendMs?: number | null;
+  message?: string;
+}
+
 interface TestResult {
   sent: number;
   failed: number;
-  devices: Array<{ id: string; deviceLabel: string | null; result: "sent" | "failed" | "removed" }>;
+  devices: TestDevice[];
+  stages?: { subsQueryMs: number; sendMs: number; writeMs: number; totalMs: number };
+  serverTs?: number;
+  hint?: "no_device";
+}
+
+/** Delivery needs a fresh subscription when the server or the push service says it is dead. */
+const DEAD_STATUSES: TestStatus[] = ["gone", "unauthorized"];
+
+function legacyMessage(d: TestDevice): string {
+  if (d.result === "sent") return "sent";
+  if (d.result === "removed") return "no longer valid, removed";
+  return "failed";
+}
+
+function formatMs(ms: number): string {
+  return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
 }
 
 interface PrefCategory {
@@ -56,6 +87,25 @@ export function PushSettings() {
   const [testResult, setTestResult] = useState<TestResult | null>(null);
   const [testError, setTestError] = useState("");
   const [enableNote, setEnableNote] = useState("");
+  const [receipts, setReceipts] = useState<PushReceipt[]>([]);
+  const [testReceipt, setTestReceipt] = useState<PushReceipt | null>(null);
+  const [testSentAt, setTestSentAt] = useState<number | null>(null);
+  const [reregBusy, setReregBusy] = useState(false);
+  const [reregNote, setReregNote] = useState("");
+
+  const loadReceipts = useCallback(async () => {
+    setReceipts((await readPushReceipts()).slice(0, 10));
+  }, []);
+
+  // The service worker reports each push it shows; the first test push after
+  // pressing the button gives this device's end-to-end time.
+  useEffect(() => {
+    void loadReceipts();
+    return onPushReceived((r) => {
+      if (r.id?.startsWith("test-")) setTestReceipt((prev) => prev ?? r);
+      void loadReceipts();
+    });
+  }, [loadReceipts]);
 
   const load = useCallback(async () => {
     setError("");
@@ -63,7 +113,7 @@ export function PushSettings() {
       const cfg = await fetchPushConfig();
       setConfig(cfg);
       setState(await getPushState(cfg));
-      const device = await getThisDeviceCheck();
+      const device = await getThisDeviceCheck(cfg.publicKey);
       setCheck(device);
       if (device.endpoint) {
         setServerStatus(
@@ -101,10 +151,36 @@ export function PushSettings() {
     await load();
   };
 
+  // Offer a fresh subscription when the server does not know this device, it is
+  // failing, it was made with an old key, or the last test said it is dead.
+  const needsReregister =
+    !!config?.enabled &&
+    !!check &&
+    check.permission === "granted" &&
+    ((check.hasSubscription &&
+      ((serverStatus !== null && (!serverStatus.known || serverStatus.failing)) || check.keyMatches === false)) ||
+      !!testResult?.devices.some((d) => (d.status ? DEAD_STATUSES.includes(d.status) : d.result === "removed")));
+
+  const onReregister = async () => {
+    setReregBusy(true);
+    setError("");
+    setReregNote("");
+    const result = await resubscribeThisDevice(config?.publicKey ?? null);
+    setReregBusy(false);
+    if (result.ok) setReregNote("This device is registered again. Send a test to check it.");
+    else if (result.reason === "denied") setError(PUSH_DENIED_TEXT);
+    else if (result.reason === "not-configured") setError("Notifications are not set up yet");
+    else setError("Could not register this device again");
+    if (result.ok) setTestResult(null);
+    await load();
+  };
+
   const sendTest = async () => {
     setTestBusy(true);
     setTestError("");
     setTestResult(null);
+    setTestReceipt(null);
+    setTestSentAt(Date.now());
     try {
       setTestResult(await api.post<TestResult>("/api/notifications/push/test"));
     } catch (err: any) {
@@ -182,7 +258,32 @@ export function PushSettings() {
             <dd>{serverStatus ? (serverStatus.known ? (serverStatus.failing ? "Yes, not responding" : "Yes") : "No") : "Unknown"}</dd>
             <dt className="text-gray-500">Last delivery</dt>
             <dd>{serverStatus?.lastSuccessAt ? new Date(serverStatus.lastSuccessAt).toLocaleString() : "None yet"}</dd>
+            {check.hasSubscription && (
+              <>
+                <dt className="text-gray-500">Subscribed with current server key</dt>
+                <dd>{check.keyMatches === null ? "Unknown" : check.keyMatches ? "Yes" : "No"}</dd>
+              </>
+            )}
           </dl>
+        )}
+        {needsReregister && (
+          <div className="space-y-1">
+            <p className="text-sm text-warning-700">
+              This device's registration is not working. Register it again to receive notifications.
+            </p>
+            <button
+              onClick={onReregister}
+              disabled={reregBusy}
+              className="rounded-md bg-primary-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-primary-700 disabled:opacity-50"
+            >
+              {reregBusy ? "Registering..." : "Re-register this device"}
+            </button>
+          </div>
+        )}
+        {reregNote && (
+          <p role="status" className="text-xs text-gray-700">
+            {reregNote}
+          </p>
         )}
       </section>
 
@@ -203,10 +304,52 @@ export function PushSettings() {
           <p role="status" className="text-sm text-gray-700">No devices registered. Enable notifications on this device first.</p>
         )}
         {testResult && testResult.devices.length > 0 && (
-          <ul role="status" className="text-sm text-gray-800">
-            {testResult.devices.map((d) => (
-              <li key={d.id}>
-                {d.deviceLabel || "Browser"}: {d.result === "sent" ? "sent" : d.result === "removed" ? "no longer valid, removed" : "failed"}
+          <div role="status" className="space-y-1">
+            <ul className="text-sm text-gray-800">
+              {testResult.devices.map((d) => (
+                <li key={d.id}>
+                  {d.deviceLabel || "Browser"}: {d.message || legacyMessage(d)}
+                  {d.host && (
+                    <span className="text-xs text-gray-500">
+                      {" "}
+                      ({d.host}
+                      {d.statusCode != null ? `, status ${d.statusCode}` : ""})
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+            {testResult.stages && (
+              <p className="text-xs text-gray-500">
+                Server: finding devices {formatMs(testResult.stages.subsQueryMs)}, sending{" "}
+                {formatMs(testResult.stages.sendMs)}, saving {formatMs(testResult.stages.writeMs)}, total{" "}
+                {formatMs(testResult.stages.totalMs)}.
+              </p>
+            )}
+          </div>
+        )}
+        {testSentAt !== null && testReceipt && (
+          <p className="text-xs text-gray-700">
+            This device showed the test{" "}
+            {formatMs(Math.max(0, testReceipt.receivedAt - (testResult?.serverTs ?? testReceipt.serverTs)))} after the
+            server sent it. This uses the phone's clock, so it is only accurate when the phone's time is set
+            automatically.
+          </p>
+        )}
+      </section>
+
+      <section aria-labelledby="push-receipts-heading" className="space-y-2">
+        <h2 id="push-receipts-heading" className="font-semibold text-gray-900">
+          Recent pushes on this device
+        </h2>
+        {receipts.length === 0 ? (
+          <p className="text-sm text-gray-600">None shown on this device yet.</p>
+        ) : (
+          <ul aria-label="Recent pushes" className="text-sm text-gray-800">
+            {receipts.map((r, i) => (
+              <li key={`${r.id}-${r.receivedAt}-${i}`}>
+                {new Date(r.receivedAt).toLocaleString()}: {r.id.startsWith("test-") ? "test" : "notification"}, arrived{" "}
+                {formatMs(Math.max(0, r.receivedAt - r.serverTs))} after sending
               </li>
             ))}
           </ul>
@@ -254,6 +397,17 @@ export function PushSettings() {
             No restrictions (Xiaomi, Redmi, POCO: Chrome &gt; Battery saver &gt; No restrictions, turn Autostart on and lock
             Chrome in recent apps). Oppo, Realme, Vivo, Samsung and others have a similar battery or app-launch setting
             for Chrome.
+          </li>
+          <li>
+            Xiaomi, Redmi, POCO (MIUI / HyperOS) checklist: Settings &gt; Apps &gt; Chrome (and CampusGate if listed):
+            Autostart on; Battery saver &gt; No restrictions; Notifications &gt; allow, show on lock screen, and set the
+            CampusGate category to Urgent or High; turn off Pause app activity if unused. In Chrome, Site settings, keep
+            notifications allowed and turn off Remove permissions if unused. Turn off Data saver for Chrome (or allow
+            unrestricted data), turn Do Not Disturb off, and lock Chrome in recent apps.
+          </li>
+          <li>
+            Still nothing? Press Send a test notification above. If it says the push service rejected the device or the
+            device expired, press Re-register this device.
           </li>
           <li>
             Windows: Settings &gt; System &gt; Notifications, turn Chrome on and Do not disturb off. In Chrome, Settings

@@ -31,6 +31,15 @@ let intentionalClose = false;
 
 type MessageHandler = (data: any) => void;
 const handlers = new Map<string, Set<MessageHandler>>();
+const openHandlers = new Set<() => void>();
+
+/** Runs on every (re)connect, so listeners can refetch what they missed while offline. */
+export function onOpen(handler: () => void) {
+  openHandlers.add(handler);
+  return () => {
+    openHandlers.delete(handler);
+  };
+}
 
 export function connectSocket() {
   const token = useAuthStore.getState().token;
@@ -49,6 +58,7 @@ export function connectSocket() {
   socket.onopen = () => {
     console.log("[WS] Connected");
     startPing();
+    openHandlers.forEach((handler) => handler());
   };
 
   socket.onmessage = (event) => {

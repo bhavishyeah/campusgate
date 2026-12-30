@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parsePushPayload, safeUrl } from "../../../worker/push-core";
+import { isTestId, parsePushPayload, safeUrl, withNotificationId } from "../../../worker/push-core";
 
 const origin = "https://campusgate.example";
 
@@ -33,5 +33,24 @@ describe("safeUrl", () => {
   it("returns root for empty input", () => {
     expect(safeUrl(undefined, origin)).toBe(`${origin}/`);
     expect(safeUrl("", origin)).toBe(`${origin}/`);
+  });
+});
+
+describe("withNotificationId", () => {
+  it("appends nid and keeps existing query params", () => {
+    expect(withNotificationId(`${origin}/notices/n1?x=1`, "abc")).toBe(`${origin}/notices/n1?x=1&nid=abc`);
+  });
+  it("leaves the URL alone for empty ids, test ids and unparsable URLs", () => {
+    expect(withNotificationId(`${origin}/`, "")).toBe(`${origin}/`);
+    expect(withNotificationId(`${origin}/`, "test-123")).toBe(`${origin}/`);
+    expect(withNotificationId("not a url", "abc")).toBe("not a url");
+  });
+});
+
+describe("isTestId", () => {
+  it("matches only the test- prefix", () => {
+    expect(isTestId("test-1")).toBe(true);
+    expect(isTestId("n-test-1")).toBe(false);
+    expect(isTestId(null)).toBe(false);
   });
 });
