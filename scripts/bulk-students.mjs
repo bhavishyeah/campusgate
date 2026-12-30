@@ -18,7 +18,7 @@
  *   node scripts/bulk-students.mjs --file students.csv --dry-run
  *
  * Environment (NEVER hardcode secrets):
- *   API            API base URL      (default https://campusgate.up.railway.app)
+ *   API            API base URL      (default https://campusgate-production-2a37459d.up.railway.app)
  *   ADMIN_EMAIL    admin login email (default admin@demo.edu)
  *   ADMIN_PASSWORD admin password    (default admin123 — override for real use)
  *   THROTTLE_MS    delay between creates (default 250)
@@ -46,7 +46,7 @@
 import { readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 
-const API = (process.env.API ?? "https://campusgate.up.railway.app").replace(/\/$/, "");
+const API = (process.env.API ?? "https://campusgate-production-2a37459d.up.railway.app").replace(/\/$/, "");
 // After rotating seed passwords, the new admin password is picked up from the
 // git-ignored scripts/.seed-credentials.local.json when ADMIN_PASSWORD is unset.
 let rotated = {};

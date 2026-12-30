@@ -12,9 +12,9 @@
 - `200 {"status":"ok","db":"up","timestamp":"..."}`
 - `503 {"status":"error","db":"down","timestamp":"..."}` (query failed or took longer than 8 s; the real error is logged on the server as a warning)
 
-Uptime monitor URL: `https://campusgate.up.railway.app/api/health/ready`, expect HTTP 200.
+Uptime monitor URL: `https://campusgate-production-2a37459d.up.railway.app/api/health/ready`, expect HTTP 200.
 
-Quick check: `curl -i https://campusgate.up.railway.app/api/health/ready`, or run
+Quick check: `curl -i https://campusgate-production-2a37459d.up.railway.app/api/health/ready`, or run
 `node scripts/prod-smoke.mjs` (step A2).
 
 ## Sentry error tracking (optional)

@@ -24,7 +24,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
-const API = (process.env.API ?? "https://campusgate.up.railway.app").replace(/\/$/, "");
+const API = (process.env.API ?? "https://campusgate-production-2a37459d.up.railway.app").replace(/\/$/, "");
 
 // Credentials: SMOKE_<ROLE>_EMAIL / SMOKE_<ROLE>_PASSWORD env vars, else the password
 // stored for that email in scripts/.seed-credentials.local.json (written by

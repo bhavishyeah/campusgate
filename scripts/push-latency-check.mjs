@@ -18,7 +18,7 @@
  * Exit code is non-zero only when login or an API call fails; a dead device is reported, not failed.
  */
 import { readFileSync } from "node:fs";
-const API = (process.env.API ?? "https://campusgate.up.railway.app").replace(/\/$/, "");
+const API = (process.env.API ?? "https://campusgate-production-2a37459d.up.railway.app").replace(/\/$/, "");
 const args = process.argv.slice(2);
 const RUN = args.includes("--run");
 const emailIdx = args.indexOf("--email");
