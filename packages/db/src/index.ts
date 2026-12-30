@@ -1,5 +1,4 @@
-import { PrismaClient, Prisma } from "@prisma/client";
-import { registerTransaction, flushAfterCommit, discardAfterCommit } from "./after-commit.js";
+﻿import { PrismaClient, Prisma } from "@prisma/client";
 
 const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;
@@ -30,18 +29,18 @@ if (process.env.NODE_ENV !== "production") globalForPrisma.prisma = prisma;
  *     `authenticate` middleware and the WebSocket `/connect` handshake).
  *   - Platform / SUPER_ADMIN routes that are cross-tenant by design.
  * Every tenant-scoped read/write MUST still go through `withTenant` on the
- * base `prisma` client — never through `privilegedPrisma`.
+ * base `prisma` client â€” never through `privilegedPrisma`.
  *
  * Connection-string selection + fallback (documented in apps/api/.env.example):
- *   1. PRIVILEGED_DATABASE_URL  — preferred; the dedicated privileged URL.
- *   2. DIRECT_URL               — fallback; the postgres session-pooler URL
+ *   1. PRIVILEGED_DATABASE_URL  â€” preferred; the dedicated privileged URL.
+ *   2. DIRECT_URL               â€” fallback; the postgres session-pooler URL
  *                                 (same shape/role as the privileged URL), so
  *                                 the app keeps working without a new secret.
- *   3. DATABASE_URL             — last-resort fallback so that tests which only
+ *   3. DATABASE_URL             â€” last-resort fallback so that tests which only
  *                                 set DATABASE_URL (mocked suites, the escape
  *                                 harness) can import this module without
  *                                 crashing. NOTE: if this falls back to the
- *                                 `campass_app` URL it will NOT bypass RLS — the
+ *                                 `campass_app` URL it will NOT bypass RLS â€” the
  *                                 privileged URL/`DIRECT_URL` MUST point at the
  *                                 postgres/owner role in any real deployment,
  *                                 never at `campass_app`.
@@ -76,7 +75,6 @@ if (process.env.NODE_ENV !== "production")
 export type DbClient = PrismaClient | Prisma.TransactionClient;
 
 export * from "@prisma/client";
-export { runAfterCommit } from "./after-commit.js";
 export type { PrismaClient } from "@prisma/client";
 
 /**
@@ -138,15 +136,15 @@ export async function withTenant<T>(
 
 /**
  * A dedicated `campass_app`-backed Prisma client used ONLY for grant-authorized
- * break-glass reads (`withSupportGrant`, design §6.2). It is the SAME
+ * break-glass reads (`withSupportGrant`, design Â§6.2). It is the SAME
  * NOSUPERUSER/NOBYPASSRLS role as the runtime tenant client, so the tenant GUC
  * is a REAL enforcing layer for a break-glass access (unlike `privilegedPrisma`,
  * which bypasses RLS). It is NOT a standing session: a connection is used only
  * inside `withSupportGrant`, per access, and only after the service layer has
  * validated an ACTIVE grant.
  *
- * URL: this MUST be the `campass_app` (NOBYPASSRLS, port 6543) URL — i.e.
- * DATABASE_URL, the same role the runtime tenant client uses. The entire §6.2
+ * URL: this MUST be the `campass_app` (NOBYPASSRLS, port 6543) URL â€” i.e.
+ * DATABASE_URL, the same role the runtime tenant client uses. The entire Â§6.2
  * safety argument rests on it. A misconfigured env that points DATABASE_URL at a
  * BYPASSRLS role would silently defeat break-glass scoping; the probe below
  * (`assertBreakGlassRoleIsRlsSubject`) makes that fail CLOSED on first use.
@@ -192,11 +190,11 @@ async function assertBreakGlassRoleIsRlsSubject(
 
 /**
  * Run `fn` as `campass_app` with the tenant GUC pinned to ONE institution, for a
- * validated break-glass grant (design §6.2). RLS enforces the scope (campass_app
+ * validated break-glass grant (design Â§6.2). RLS enforces the scope (campass_app
  * is NOBYPASSRLS); the service layer still adds explicit `where institutionId`
  * filters (defense in depth that is genuine because the GUC layer is real).
  *
- * READ-ONLY BY CONSTRUCTION — the transaction's FIRST statement is
+ * READ-ONLY BY CONSTRUCTION â€” the transaction's FIRST statement is
  * `SET TRANSACTION READ ONLY`, so Postgres itself rejects any write DML inside
  * `fn` (campass_app otherwise holds INSERT/UPDATE/DELETE on tenant tables via the
  * B-1 grants). Break-glass can never mutate tenant data, by mechanism.
@@ -206,8 +204,8 @@ async function assertBreakGlassRoleIsRlsSubject(
  * (4) `fn(tx)`.
  *
  * NOTE: audit writes for each break-glass access CANNOT run inside this
- * read-only transaction — they are written by a SEPARATE privileged
- * `recordAuditEvent` call (on `privilegedPrisma`) AFTER this returns (§6.3).
+ * read-only transaction â€” they are written by a SEPARATE privileged
+ * `recordAuditEvent` call (on `privilegedPrisma`) AFTER this returns (Â§6.3).
  *
  * `institutionId` must be a validated institution cuid from the authz/grant
  * layer, never caller-supplied text, and never the empty string.
@@ -230,4 +228,40 @@ export async function withSupportGrant<T>(
     },
     { maxWait: 15000, timeout: 30000 },
   );
+}
+
+// ─── Post-commit hooks (inlined: the API runs this package as raw .ts under Node, which cannot resolve a relative './x.js' import to a .ts file) ───
+/**
+ * Post-commit hooks for tenant transactions. `withTenant` registers its
+ * transaction client here; callbacks queued with `runAfterCommit` run after the
+ * transaction commits and are dropped if it rolls back. For any other client
+ * (the base `prisma`, a test double) the callback runs immediately.
+ */
+const pending = new WeakMap<object, Array<() => void>>();
+
+function registerTransaction(tx: object): void {
+  pending.set(tx, []);
+}
+
+function flushAfterCommit(tx: object): void {
+  const fns = pending.get(tx);
+  pending.delete(tx);
+  if (!fns) return;
+  for (const fn of fns) {
+    try {
+      fn();
+    } catch (err) {
+      console.warn("after-commit hook failed", err instanceof Error ? err.message : "unknown");
+    }
+  }
+}
+
+function discardAfterCommit(tx: object): void {
+  pending.delete(tx);
+}
+
+export function runAfterCommit(db: unknown, fn: () => void): void {
+  const list = db && typeof db === "object" ? pending.get(db as object) : undefined;
+  if (list) list.push(fn);
+  else fn();
 }
