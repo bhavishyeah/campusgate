@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Push subscriptions / preferences LIVE suite. TEST Supabase project only
  * (live-test-env.ts refuses the production ref). Self-contained under the PUSHT_TEST_
  * prefix. Run alone: npx vitest run --config vitest.integration.config.ts push-subscriptions
@@ -226,6 +226,59 @@ describe("dispatcher against the real tables", () => {
       expect(sender.sent).toHaveLength(0);
     } finally {
       await o.institution.update({ where: { id: instB }, data: { status: "ACTIVE" } });
+    }
+  }, 120_000);
+});
+
+describe("push enqueue after commit (live)", () => {
+  async function setup(tag: string) {
+    const sender = new senderMod.InMemoryPushSender();
+    const warns: Array<{ msg: string; obj: unknown }> = [];
+    const d = new dispatcherMod.PushDispatcher({
+      sender: () => sender,
+      log: { info: () => {}, warn: (obj: unknown, msg?: string) => warns.push({ msg: String(msg ?? obj), obj }), error: () => {} },
+    });
+    const index = await import("../../services/push/index.js");
+    index.setPushSender(sender);
+    dispatcherMod.setPushDispatcher(d);
+    const user = await mkUser(instA);
+    await o.pushSubscription.create({ data: subData(user.id, instA, tag) });
+    return { sender, d, warns, user, index };
+  }
+  function reset(index: typeof import("../../services/push/index.js")) {
+    index.setPushSender(null);
+    dispatcherMod.setPushDispatcher(null);
+  }
+  it("a push job enqueued inside withTenant sees the committed rows on its first attempt", async () => {
+    const { sender, d, warns, user, index } = await setup("ac-commit");
+    try {
+      const result = await withRetry(() =>
+        db.withTenant(instA, (tx: any) => notifs.notifyUsers(instA, [user.id], { title: "T", body: "B", type: "fees.x" }, tx)),
+      );
+      expect(result.recipients).toHaveLength(1);
+      await d.idle();
+      expect(sender.sent.map((s) => s.target.endpoint)).toEqual([FCM("ac-commit")]);
+      expect(warns.filter((w) => w.msg.includes("rows_missing"))).toHaveLength(0);
+    } finally {
+      reset(index);
+    }
+  }, 120_000);
+  it("the push job is dropped when the transaction rolls back", async () => {
+    const { sender, d, warns, user, index } = await setup("ac-rollback");
+    const marker = `rollback-${Date.now()}`;
+    try {
+      await expect(
+        db.withTenant(instA, async (tx: any) => {
+          await notifs.notifyUsers(instA, [user.id], { title: marker, body: "B", type: "fees.x" }, tx);
+          throw new Error("force rollback");
+        }),
+      ).rejects.toThrow(/force rollback|Can't reach|Transaction/);
+      await d.idle();
+      expect(sender.sent).toHaveLength(0);
+      expect(warns.filter((w) => w.msg.includes("rows_missing"))).toHaveLength(0);
+      expect(await o.notification.count({ where: { institutionId: instA, title: marker } })).toBe(0);
+    } finally {
+      reset(index);
     }
   }, 120_000);
 });
