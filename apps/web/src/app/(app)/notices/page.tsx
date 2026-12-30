@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import { Megaphone } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -12,6 +13,8 @@ import { useCanManage, useCanPost, useNoticeBoard } from "@/features/notices/hoo
 import { FILTER_LABEL } from "@/features/notices/labels";
 import type { BoardFilter } from "@/features/notices/types";
 import { can } from "@/lib/authz";
+import { noticesKeys } from "@/features/notices/keys";
+import { observeNotificationChange } from "@/lib/notificationSync";
 import { useAuthStore } from "@/stores/auth";
 
 const FILTERS = Object.keys(FILTER_LABEL) as BoardFilter[];
@@ -24,6 +27,12 @@ export default function NoticesPage() {
   const [filter, setFilter] = useState<BoardFilter>("all");
   const [includeExpired, setIncludeExpired] = useState(false);
   const board = useNoticeBoard(filter, includeExpired);
+  const qc = useQueryClient();
+  // Bell reads also set the notice read state on the server; refetch so the count follows.
+  useEffect(
+    () => observeNotificationChange(() => void qc.invalidateQueries({ queryKey: noticesKeys.all })),
+    [qc],
+  );
 
   if (!allowed) return <NoAccess what="notices" />;
 

@@ -23,6 +23,20 @@ vi.mock("@campusgate/db", () => {
       (where.userId === undefined || r.userId === where.userId) &&
       (where.read === undefined || r.read === where.read);
     return {
+      noticeRecipient: {
+        updateMany: async ({ where, data }: any) => {
+          const hit = store.recipients.filter(
+            (r: any) =>
+              r.institutionId === institutionId &&
+              r.institutionId === where.institutionId &&
+              r.userId === where.userId &&
+              (where.notificationId === undefined || r.notificationId === where.notificationId) &&
+              (where.readAt === null ? r.readAt === null : true),
+          );
+          hit.forEach((r: any) => Object.assign(r, data));
+          return { count: hit.length };
+        },
+      },
       notification: {
         findMany: async ({ where, orderBy, skip = 0, take }: any) => {
           store.lastOrderBy = orderBy;
@@ -81,6 +95,7 @@ beforeEach(async () => {
   store.rows = [];
   store.lastOrderBy = undefined;
   store.afterUpdate = null;
+  store.recipients = [];
   app = await makeApp();
 });
 
@@ -162,5 +177,48 @@ describe("GET /", () => {
   it("GET /unread-count counts only the caller's unread rows", async () => {
     store.rows = [row("a", "u1"), row("b", "u1", { read: true }), row("c", "u2")];
     expect((await call(app, "GET", "/unread-count", "u1")).json()).toEqual({ unreadCount: 1 });
+  });
+});
+
+describe("notice board read state", () => {
+  const rec = (id: string, userId: string, over: any = {}) => ({
+    id,
+    userId,
+    institutionId: "inst-1",
+    notificationId: null as string | null,
+    readAt: null as Date | null,
+    ...over,
+  });
+  const byId = (id: string) => store.recipients.find((r: any) => r.id === id);
+
+  it("read-all sets readAt only for the caller's unread recipients in the same tenant", async () => {
+    const earlier = new Date(2026, 0, 1);
+    store.rows = [row("a", "u1")];
+    store.recipients = [
+      rec("r1", "u1"),
+      rec("r2", "u1", { readAt: earlier }),
+      rec("r3", "u2"),
+      rec("r4", "u1", { institutionId: "inst-2" }),
+    ];
+    expect((await call(app, "POST", "/read-all", "u1")).json()).toEqual({ success: true, updated: 1, unreadCount: 0 });
+    expect(byId("r1").readAt).toBeInstanceOf(Date);
+    expect(byId("r2").readAt).toBe(earlier);
+    expect(byId("r3").readAt).toBeNull();
+    expect(byId("r4").readAt).toBeNull();
+  });
+
+  it("marking one notification read sets readAt only on its linked recipient", async () => {
+    store.rows = [row("a", "u1"), row("b", "u1")];
+    store.recipients = [rec("r1", "u1", { notificationId: "a" }), rec("r2", "u1", { notificationId: "b" })];
+    expect((await call(app, "POST", "/a/read", "u1")).statusCode).toBe(200);
+    expect(byId("r1").readAt).toBeInstanceOf(Date);
+    expect(byId("r2").readAt).toBeNull();
+  });
+
+  it("another user's notification id changes no recipient", async () => {
+    store.rows = [row("a", "u2")];
+    store.recipients = [rec("r1", "u2", { notificationId: "a" })];
+    expect((await call(app, "POST", "/a/read", "u1")).statusCode).toBe(404);
+    expect(byId("r1").readAt).toBeNull();
   });
 });

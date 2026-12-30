@@ -70,6 +70,11 @@ export async function notificationRoutes(app: FastifyInstance) {
       });
 
       if (updated.count === 0) return { notFound: true as const };
+      // Keep the notice board's own read state in step with the bell.
+      await tx.noticeRecipient.updateMany({
+        where: { institutionId, userId, notificationId: id, readAt: null },
+        data: { readAt: new Date() },
+      });
 
       const unreadCount = await tx.notification.count({
         where: { userId, read: false },
@@ -93,6 +98,10 @@ export async function notificationRoutes(app: FastifyInstance) {
       const result = await tx.notification.updateMany({
         where: { userId, read: false },
         data: { read: true },
+      });
+      await tx.noticeRecipient.updateMany({
+        where: { institutionId, userId, readAt: null },
+        data: { readAt: new Date() },
       });
       // Rows may arrive while this runs, so report the real remaining count.
       const remaining = await tx.notification.count({ where: { userId, read: false } });

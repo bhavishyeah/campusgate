@@ -11,6 +11,8 @@ export type NotificationChange = { type: "read"; id: string } | { type: "read-al
 type Listener = (change: NotificationChange) => void;
 
 const listeners = new Set<Listener>();
+// Observers hear every change, including this tab's own bell, so other views (the notice board) can refetch.
+const observers = new Set<Listener>();
 let channel: BroadcastChannel | null | undefined;
 
 function getChannel(): BroadcastChannel | null {
@@ -22,6 +24,7 @@ function getChannel(): BroadcastChannel | null {
         const data = e.data as NotificationChange | undefined;
         if (data && (data.type === "read" || data.type === "read-all")) {
           listeners.forEach((l) => l(data));
+          observers.forEach((l) => l(data));
         }
       };
     }
@@ -37,6 +40,7 @@ function getChannel(): BroadcastChannel | null {
  */
 export function broadcastNotificationChange(change: NotificationChange, opts: { local?: boolean } = {}): void {
   if (opts.local !== false) listeners.forEach((l) => l(change));
+  observers.forEach((l) => l(change));
   try {
     getChannel()?.postMessage(change);
   } catch {
@@ -49,6 +53,14 @@ export function onNotificationChange(listener: Listener): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
+  };
+}
+
+export function observeNotificationChange(listener: Listener): () => void {
+  getChannel();
+  observers.add(listener);
+  return () => {
+    observers.delete(listener);
   };
 }
 
@@ -105,6 +117,7 @@ export async function consumeNotificationId(id: string | null | undefined): Prom
 export function resetNotificationSyncForTests(): void {
   consumed.clear();
   listeners.clear();
+  observers.clear();
   try {
     channel?.close();
   } catch {
