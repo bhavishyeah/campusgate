@@ -1,0 +1,21 @@
+{
+    "steps":  [
+                  "Plan item 11: scripts/push-latency-check.mjs modelled on scripts/prod-smoke.mjs; default dry-run (health check only); --run logs in with creds from scripts/.seed-credentials.local.json (never printed), GET /api/notifications/push/config, POST /api/notifications/push/test once, prints login/config/test round-trip ms, server stages and per-device message/status/host/sendMs; exits non-zero only on login/API failure.",
+                  "Plan item 12: write .agents/tasks/notification-reliability/findings.md (root causes R1-R7 with evidence, M1-M11, latency before/after where measured, device-side causes, open points M10/M11, MIUI checklist) and add a Troubleshooting section plus updated Delivery behaviour to docs/notifications.md; commit locally \u0027docs: notification reliability findings and troubleshooting\u0027."
+              ],
+    "id":  "FEAT-003",
+    "type":  "docs",
+    "description":  "Latency script and documentation. Depends on FEAT-001 (test endpoint response). See plan.md items 11-12.",
+    "findings":  "Done. scripts/push-latency-check.mjs: dry run by default (GET /api/health only, exit 0 even if health is not 200, prints a warning); --run [--email] logs in (password from scripts/.seed-credentials.local.json or SMOKE_PUSH_PASSWORD, never printed), GET push/config, POST push/test once, prints login/config/test ms, server stages, per-device status/code/host/sendMs/message. Non-zero exit only on login/API failure. NOTE: the default API URL https://campusgate.up.railway.app currently returns 404 \u0027Application not found\u0027 for /api/health, so the orchestrator must pass API=\u003ccurrent Railway URL\u003e for a real --run; --run was NOT executed (it would send a push to production devices). No latency numbers measured. findings.md written (R1-R7, M1-M11, device causes, MIUI checklist, open points M10/M11); docs/notifications.md Delivery behaviour rewritten and Troubleshooting added. Verification: dry run exit 0; apps/api npx vitest run 105 files / 1368 tests passed (211 s, no timeouts).",
+    "verification":  [
+                         "cd c:\\campusgate; node scripts/push-latency-check.mjs",
+                         "cd c:\\campusgate\\apps\\api; npx vitest run"
+                     ],
+    "blocked_reason":  null,
+    "acceptance_criteria":  [
+                                "node scripts/push-latency-check.mjs (dry run) exits 0, makes no write request and prints no secrets",
+                                "findings.md lists every root cause, every mark-as-read defect and the MIUI checklist",
+                                "docs/notifications.md has a troubleshooting guide"
+                            ],
+    "status":  "completed"
+}
