@@ -1,5 +1,171 @@
-﻿import { PrismaClient, Prisma } from "@prisma/client";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { PrismaClient, Prisma } from "@prisma/client";
 
+/**
+ * Opt-in per-request DB timing (DB_QUERY_TIMING=1, off by default; when off
+ * the clients are constructed exactly as before and nothing below runs).
+ *
+ * Nothing sensitive is read: no SQL text, params, target, model args or
+ * results. Two measures are kept, because Prisma emits "query" events from the
+ * engine outside the caller's async context (measured on TEST: 0 of 4 events
+ * saw the AsyncLocalStorage store), so wire statements cannot be attributed to
+ * a request under concurrency:
+ *   - operations / opMs: Prisma operations (model calls and raw queries) run
+ *     inside the request's AsyncLocalStorage store, counted with a
+ *     `$extends({ query: { $allOperations } })` wrapper. Exact per request.
+ *     opMs is wall-clock around each operation (includes pool wait).
+ *   - txCount / txWaitMs: `withTenant` transactions and the time each waited
+ *     for a pool connection + BEGIN before its callback ran. Exact per request.
+ *   - statements / dbMs: process-wide wire statements (and engine-reported
+ *     durations, from the "query" event) seen between request start and end.
+ *     Exact only when `overlapped` is false (no other timed request in flight).
+ */
+export interface DbTimingStore {
+  operations: number;
+  opMs: number;
+  txCount: number;
+  txWaitMs: number;
+  startStatements: number;
+  startDbMs: number;
+  overlapped: boolean;
+}
+export interface DbTimingSummary {
+  operations: number;
+  opMs: number;
+  txCount: number;
+  txWaitMs: number;
+  statements: number;
+  dbMs: number;
+  overlapped: boolean;
+}
+const dbTimingStorage = new AsyncLocalStorage<DbTimingStore>();
+const DB_TIMING_ENABLED = process.env.DB_QUERY_TIMING === "1";
+let wireStatements = 0;
+let wireDbMs = 0;
+const activeTimings = new Set<DbTimingStore>();
+
+export function isDbTimingEnabled(): boolean {
+  return DB_TIMING_ENABLED;
+}
+
+function newTimingStore(): DbTimingStore {
+  const store: DbTimingStore = {
+    operations: 0,
+    opMs: 0,
+    txCount: 0,
+    txWaitMs: 0,
+    startStatements: wireStatements,
+    startDbMs: wireDbMs,
+    overlapped: activeTimings.size > 0,
+  };
+  for (const other of activeTimings) other.overlapped = true;
+  activeTimings.add(store);
+  return store;
+}
+
+/**
+ * Start a counter and run `next` inside it (callback-style Fastify hook:
+ * `onRequest: (req, _res, done) => { req.dbTiming = startDbTiming(done); }`).
+ * Everything `next` continues into, including the route handler, sees the store.
+ */
+export function startDbTiming(next: () => void): DbTimingStore {
+  const store = newTimingStore();
+  dbTimingStorage.run(store, next);
+  return store;
+}
+
+/** Close a store opened by `startDbTiming` and return its totals. */
+export function finishDbTiming(store: DbTimingStore): DbTimingSummary {
+  activeTimings.delete(store);
+  return {
+    operations: store.operations,
+    opMs: store.opMs,
+    txCount: store.txCount,
+    txWaitMs: store.txWaitMs,
+    statements: wireStatements - store.startStatements,
+    dbMs: wireDbMs - store.startDbMs,
+    overlapped: store.overlapped,
+  };
+}
+
+/** Run `fn` with a fresh counter; returns the result plus the totals. */
+export async function runWithDbTiming<T>(
+  fn: () => Promise<T>,
+): Promise<DbTimingSummary & { result: T }> {
+  const store = newTimingStore();
+  try {
+    const result = await dbTimingStorage.run(store, fn);
+    return { result, ...finishDbTiming(store) };
+  } finally {
+    activeTimings.delete(store);
+  }
+}
+
+/** Record one Prisma operation into the current store (exported for tests). */
+export function recordDbOperation(durationMs: number): void {
+  const store = dbTimingStorage.getStore();
+  if (!store) return;
+  store.operations += 1;
+  store.opMs += durationMs;
+}
+
+/**
+ * Record the time from calling `withTenant` to its callback starting: pool
+ * connection acquire + BEGIN (+ DEALLOCATE ALL under pgbouncer=true). This is
+ * the request's pool wait for its tenant transaction. Exported for tests.
+ */
+export function recordTxWait(waitMs: number): void {
+  const store = dbTimingStorage.getStore();
+  if (!store) return;
+  store.txCount += 1;
+  store.txWaitMs += waitMs;
+}
+
+/** Record one wire statement (exported for tests). Reads only the duration. */
+export function recordDbStatement(durationMs: number): void {
+  wireStatements += 1;
+  wireDbMs += durationMs;
+}
+
+function prismaLog() {
+  const dev = process.env.NODE_ENV === "development";
+  const off = dev ? ["query", "error", "warn"] : ["error"];
+  if (!DB_TIMING_ENABLED) return off;
+  return [{ emit: "event", level: "query" }, ...off];
+}
+
+function withTiming(client: PrismaClient): PrismaClient {
+  if (!DB_TIMING_ENABLED) return client;
+  (client as unknown as {
+    $on: (e: "query", cb: (ev: { duration: number }) => void) => void;
+  }).$on("query", (ev) => recordDbStatement(ev.duration));
+  // The extended client has the same delegates, $transaction and raw methods;
+  // only $on/$use are absent, and nothing in the repo calls them.
+  return client.$extends({
+    query: {
+      async $allOperations({ args, query }) {
+        const start = performance.now();
+        try {
+          return await query(args);
+        } finally {
+          recordDbOperation(performance.now() - start);
+        }
+      },
+    },
+  }) as unknown as PrismaClient;
+}
+/*
+ * Connection pools. Each client below owns its own pool of `connection_limit`
+ * connections (Prisma's default is num_cpus*2+1, so set it explicitly in the URL):
+ * `prisma` (DATABASE_URL), `privilegedPrisma` (PRIVILEGED_DATABASE_URL), and
+ * `breakGlassPrisma` (DATABASE_URL, connects lazily on first break-glass use).
+ * Recommended production setting: the Supabase SESSION pooler, port 5432, no
+ * `pgbouncer` flag, e.g. `?connection_limit=4&pool_timeout=20`. Session mode
+ * holds a pooler connection per pool slot and the free-tier session pool is
+ * small, so keep (sum of connection_limit over the clients) x (instances that
+ * overlap during a deploy) under the pool size. Transaction mode (port 6543)
+ * also works but needs `?pgbouncer=true` (no prepared statements there).
+ */
 const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;
   privilegedPrisma: PrismaClient | undefined;
@@ -8,12 +174,9 @@ const globalForPrisma = globalThis as unknown as {
 
 export const prisma =
   globalForPrisma.prisma ??
-  new PrismaClient({
-    log:
-      process.env.NODE_ENV === "development"
-        ? ["query", "error", "warn"]
-        : ["error"],
-  });
+  withTiming(new PrismaClient({
+    log: prismaLog() as Prisma.PrismaClientOptions["log"],
+  }));
 
 if (process.env.NODE_ENV !== "production") globalForPrisma.prisma = prisma;
 
@@ -52,15 +215,12 @@ const privilegedDatabaseUrl =
 
 export const privilegedPrisma =
   globalForPrisma.privilegedPrisma ??
-  new PrismaClient({
+  withTiming(new PrismaClient({
     datasources: privilegedDatabaseUrl
       ? { db: { url: privilegedDatabaseUrl } }
       : undefined,
-    log:
-      process.env.NODE_ENV === "development"
-        ? ["query", "error", "warn"]
-        : ["error"],
-  });
+    log: prismaLog() as Prisma.PrismaClientOptions["log"],
+  }));
 
 if (process.env.NODE_ENV !== "production")
   globalForPrisma.privilegedPrisma = privilegedPrisma;
@@ -83,8 +243,11 @@ export type { PrismaClient } from "@prisma/client";
  * The RLS policies (see the `tenancy_isolation_rls` migration) read
  * `current_setting('app.current_institution_id', true)`. Setting it with
  * `set_config(..., true)` makes the value transaction-local, so it cannot leak
- * to the next request that reuses a pooled connection (verified under the
- * Supabase transaction pooler, port 6543, `pgbouncer=true`).
+ * to the next request that reuses a pooled connection. This holds in both
+ * Supabase pooler modes: session mode (port 5432, no `pgbouncer` flag, the
+ * recommended production setting for this persistent server) and transaction
+ * mode (port 6543, which REQUIRES `?pgbouncer=true`). RLS isolation is the same
+ * in both because the GUC never outlives the transaction.
  *
  * Every tenant-scoped read/write MUST go through this helper. A query run on the
  * base client outside a transaction has no tenant GUC set and, under the RLS
@@ -101,8 +264,10 @@ export async function withTenant<T>(
   fn: (tx: Prisma.TransactionClient) => Promise<T>,
 ): Promise<T> {
   let committedTx: object | null = null;
+  const txStart = DB_TIMING_ENABLED ? performance.now() : 0;
   const result = await prisma.$transaction(
     async (tx) => {
+      if (DB_TIMING_ENABLED) recordTxWait(performance.now() - txStart);
       registerTransaction(tx);
       committedTx = tx;
       try {
@@ -143,23 +308,21 @@ export async function withTenant<T>(
  * inside `withSupportGrant`, per access, and only after the service layer has
  * validated an ACTIVE grant.
  *
- * URL: this MUST be the `campass_app` (NOBYPASSRLS, port 6543) URL â€” i.e.
- * DATABASE_URL, the same role the runtime tenant client uses. The entire Â§6.2
+ * URL: this MUST be the `campass_app` (NOBYPASSRLS) URL â€” i.e.
+ * DATABASE_URL (session pooler 5432 or transaction pooler 6543 + pgbouncer=true),
+ * the same role the runtime tenant client uses. The entire Â§6.2
  * safety argument rests on it. A misconfigured env that points DATABASE_URL at a
  * BYPASSRLS role would silently defeat break-glass scoping; the probe below
  * (`assertBreakGlassRoleIsRlsSubject`) makes that fail CLOSED on first use.
  */
 export const breakGlassPrisma =
   globalForPrisma.breakGlassPrisma ??
-  new PrismaClient({
+  withTiming(new PrismaClient({
     datasources: process.env.DATABASE_URL
       ? { db: { url: process.env.DATABASE_URL } }
       : undefined,
-    log:
-      process.env.NODE_ENV === "development"
-        ? ["query", "error", "warn"]
-        : ["error"],
-  });
+    log: prismaLog() as Prisma.PrismaClientOptions["log"],
+  }));
 
 if (process.env.NODE_ENV !== "production")
   globalForPrisma.breakGlassPrisma = breakGlassPrisma;

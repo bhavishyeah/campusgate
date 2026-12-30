@@ -37,6 +37,7 @@ import { configurePushDispatcher, getPushDispatcher } from "./services/push/disp
 import { wsRoutes } from "./routes/ws.js";
 import { platformRoutes } from "./routes/platform.js";
 import { healthRoutes } from "./routes/health.js";
+import { registerDbTiming } from "./services/db-timing.js";
 
 // Client IP for rate limits comes from the right of X-Forwarded-For. Outside
 // development/test (including NODE_ENV unset) assume one proxy hop (Railway);
@@ -58,6 +59,7 @@ if (sentryEnabled) {
     setSentryUserId((request as { user?: { userId?: string } }).user?.userId);
   });
 }
+registerDbTiming(app); // opt-in (DB_QUERY_TIMING=1), no-op otherwise
 // Plugins
 await app.register(cors, {
   origin: process.env.FRONTEND_URL || "http://localhost:3000",
