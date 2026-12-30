@@ -1192,6 +1192,7 @@ model Notification {
   createdAt     DateTime    @default(now())
 
   @@index([userId, read, createdAt])
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
   @@index([institutionId])
   @@map("notifications")
 }

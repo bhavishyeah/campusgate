@@ -20,7 +20,9 @@ export async function notificationRoutes(app: FastifyInstance) {
     const where: { userId: string; read?: boolean } = { userId };
     if (unreadOnly === "true") where.read = false;
 
-    const [notifications, total, unreadCount] = await withTenant(institutionId, (tx) =>
+    // One grouped count gives both the list total and the unread count, so the
+    // request needs two queries (rows + counts) instead of three.
+    const [notifications, groups] = await withTenant(institutionId, (tx) =>
       Promise.all([
         tx.notification.findMany({
           where,
@@ -29,11 +31,12 @@ export async function notificationRoutes(app: FastifyInstance) {
           skip: (pageNum - 1) * limitNum,
           take: limitNum,
         }),
-        tx.notification.count({ where }),
-        tx.notification.count({ where: { userId, read: false } }),
+        tx.notification.groupBy({ by: ["read"], where: { userId }, _count: { _all: true } }),
       ]),
     );
-
+    const unreadCount = groups.find((g) => !g.read)?._count._all ?? 0;
+    const readCount = groups.find((g) => g.read)?._count._all ?? 0;
+    const total = unreadOnly === "true" ? unreadCount : unreadCount + readCount;
     return reply.send({
       notifications,
       unreadCount,

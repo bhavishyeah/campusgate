@@ -12,6 +12,7 @@ const store = vi.hoisted(() => ({
   rows: [] as any[],
   lastOrderBy: undefined as unknown,
   afterUpdate: null as null | (() => void),
+  queries: 0,
 }));
 
 vi.mock("@campusgate/db", () => {
@@ -38,7 +39,15 @@ vi.mock("@campusgate/db", () => {
         },
       },
       notification: {
+        groupBy: async ({ where }: any) => {
+          store.queries++;
+          const hit = visible().filter((r: Row) => match(r, where));
+          return [true, false]
+            .map((read) => ({ read, _count: { _all: hit.filter((r: Row) => r.read === read).length } }))
+            .filter((g) => g._count._all > 0);
+        },
         findMany: async ({ where, orderBy, skip = 0, take }: any) => {
+          store.queries++;
           store.lastOrderBy = orderBy;
           const list = visible().filter((r: Row) => match(r, where));
           const sorted = [...list].sort(
@@ -46,7 +55,7 @@ vi.mock("@campusgate/db", () => {
           );
           return sorted.slice(skip, skip + take);
         },
-        count: async ({ where }: any) => visible().filter((r: Row) => match(r, where)).length,
+        count: async ({ where }: any) => (store.queries++, visible()).filter((r: Row) => match(r, where)).length,
         updateMany: async ({ where, data }: any) => {
           const hit = visible().filter((r: Row) => match(r, where));
           hit.forEach((r: Row) => Object.assign(r, data));
@@ -95,6 +104,7 @@ beforeEach(async () => {
   store.rows = [];
   store.lastOrderBy = undefined;
   store.afterUpdate = null;
+  store.queries = 0;
   store.recipients = [];
   app = await makeApp();
 });
@@ -174,6 +184,13 @@ describe("GET /", () => {
     expect(all.unreadCount).toBe(1);
   });
 
+  it("list endpoint issues one query per independent need", async () => {
+    store.rows = [row("a", "u1"), row("b", "u1", { read: true })];
+    const j = (await call(app, "GET", "/", "u1")).json();
+    expect(j.pagination.total).toBe(2);
+    expect(j.unreadCount).toBe(1);
+    expect(store.queries).toBe(2);
+  });
   it("GET /unread-count counts only the caller's unread rows", async () => {
     store.rows = [row("a", "u1"), row("b", "u1", { read: true }), row("c", "u2")];
     expect((await call(app, "GET", "/unread-count", "u1")).json()).toEqual({ unreadCount: 1 });
