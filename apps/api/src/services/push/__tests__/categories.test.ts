@@ -47,7 +47,7 @@ describe("priority, urgency and ttl", () => {
   it("maps to wire urgency and ttl", () => {
     expect(urgencyFor("EMERGENCY")).toBe("high");
     expect(urgencyFor("HIGH")).toBe("high");
-    expect(urgencyFor("NORMAL")).toBe("normal");
+    expect(urgencyFor("NORMAL")).toBe("high");
     expect(ttlSecondsFor("EMERGENCY")).toBe(86_400);
     expect(ttlSecondsFor("HIGH")).toBe(21_600);
     expect(ttlSecondsFor("NORMAL")).toBe(10_800);

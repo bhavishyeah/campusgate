@@ -13,9 +13,9 @@ import type { PushOutcome, PushSender } from "./sender.js";
 /**
  * In-process background push queue (design D7). Two FIFO queues: `urgent`
  * (EMERGENCY and HIGH priority, which includes all gate passes) and `normal`. One
- * job at a time, sends in batches of 16. Push is best effort: the in-app row is
+ * job at a time, sends through a rolling pool of SEND_CONCURRENCY. Push is best effort: the in-app row is
  * the source of truth, so a lost or failed job never fails a caller. Logs carry
- * counts only; endpoints, keys and hosts are never logged.
+ * counts, timings and push-service hostnames only; endpoints and keys are never logged.
  */
 
 export type DeliveryResult =
@@ -57,13 +57,15 @@ export interface PushJob {
   /** Row-visibility retry counter, 0 to 5. Independent of attempt (F6). */
   visAttempt: number;
   runAt: number;
+  /** When the job was first enqueued (ms); survives requeues. Used for queue-wait timing. */
+  enqueuedAt?: number;
   /** When set, only these subscription ids are considered (re-queued remainder). */
   subIds?: string[];
   onDelivery?: (events: DeliveryEvent[]) => void | Promise<void>;
 }
 
 export type NewPushJob = Omit<PushJob, "attempt" | "visAttempt" | "runAt" | "subIds"> &
-  Partial<Pick<PushJob, "attempt" | "visAttempt" | "runAt">>;
+  Partial<Pick<PushJob, "attempt" | "visAttempt" | "runAt" | "enqueuedAt">>;
 
 export interface PushLogger {
   info(obj: object, msg?: string): void;
@@ -81,9 +83,9 @@ export interface DispatcherDeps {
 }
 
 export const MAX_PENDING_ITEMS = 100_000;
-export const SEND_BATCH = 16;
-export const VIS_DELAYS_MS = [3_000, 6_000, 12_000, 24_000, 48_000];
-const MAX_VIS_ATTEMPT = 5;
+export const SEND_CONCURRENCY = 32;
+export const VIS_DELAYS_MS = [250, 500, 1_000, 2_000, 4_000, 8_000, 15_000];
+const MAX_VIS_ATTEMPT = 7;
 const PRUNE_FAILURES = 8;
 const PRUNE_AFTER_MS = 7 * 24 * 3_600_000;
 const MAX_RETRY_AFTER_SEC = 60;
@@ -182,6 +184,7 @@ export class PushDispatcher {
         attempt: input.attempt ?? 0,
         visAttempt: input.visAttempt ?? 0,
         runAt: input.runAt ?? this.deps.now(),
+        enqueuedAt: input.enqueuedAt ?? this.deps.now(),
       };
       const isUrgent = job.msg.priority !== "NORMAL";
       const size = job.items.length;
@@ -298,6 +301,7 @@ export class PushDispatcher {
     const ids = job.items.map((i) => i.notificationId);
     const userIds = [...new Set(job.items.map((i) => i.userId))];
     const noMute = job.msg.priority === "EMERGENCY" || job.msg.category === "EMERGENCY";
+    const readStarted = this.deps.now();
     const read = await this.deps.runTenant(institutionId, async (tx) => {
       const rows = await tx.notification.findMany({
         where: { id: { in: ids } },
@@ -325,6 +329,7 @@ export class PushDispatcher {
       return { rows, muted, subs: subs as SubRow[] };
     });
 
+    const readTxMs = this.deps.now() - readStarted;
     const visible = new Map(read.rows.map((r) => [r.id, r]));
     const missing = job.items.filter((i) => !visible.has(i.notificationId));
     if (missing.length > 0) {
@@ -388,100 +393,113 @@ export class PushDispatcher {
       if (!any) terminal.set(key(item), "failed");
     }
 
-    // Step 3: send in batches of 16.
+    // Step 3: rolling pool, at most SEND_CONCURRENCY sends in flight. A slow endpoint
+    // only occupies one slot instead of stalling a whole batch.
+    const sendStarted = this.deps.now();
     const sentIds: string[] = [];
     const goneIds: string[] = [];
     const failedIds: string[] = [];
     const sentItems = new Set<string>();
     const failedItems = new Set<string>();
     const deferred: Array<{ sub: SubRow; item: PushJobItem; rateLimited: boolean; until: number }> = [];
+    const hostStats = new Map<string, { ms: number[]; statuses: Record<string, number> }>();
     let unauthorized = 0;
     let devices = 0;
     const sender = this.deps.sender();
+    const handle = (t: { sub: SubRow; item: PushJobItem }, o: PushOutcome): void => {
+      const k = key(t.item);
+      const host = o.timing?.host ?? endpointHost(t.sub.endpoint) ?? "unknown";
+      const stat = hostStats.get(host) ?? { ms: [], statuses: {} };
+      if (o.timing) stat.ms.push(o.timing.ms);
+      const label = String(o.timing?.statusCode ?? o.status);
+      stat.statuses[label] = (stat.statuses[label] ?? 0) + 1;
+      hostStats.set(host, stat);
+      switch (o.status) {
+        case "sent":
+          sentIds.push(t.sub.id);
+          sentItems.add(k);
+          break;
+        case "gone":
+          goneIds.push(t.sub.id);
+          failedItems.add(k);
+          break;
+        case "retry":
+          if (o.retryAfterSec !== undefined) {
+            const secs = Math.min(o.retryAfterSec, MAX_RETRY_AFTER_SEC);
+            const h = endpointHost(t.sub.endpoint);
+            const until = this.deps.now() + secs * 1000;
+            if (h) this.pausedUntilByHost.set(h, Math.max(this.pausedUntilByHost.get(h) ?? 0, until));
+            if (job.attempt === 0) deferred.push({ ...t, rateLimited: true, until });
+            else failedItems.add(k); // second 429: failed, no failureCount change
+          } else {
+            failedIds.push(t.sub.id);
+            failedItems.add(k);
+          }
+          break;
+        case "rejected":
+          failedIds.push(t.sub.id);
+          failedItems.add(k);
+          break;
+        case "unauthorized":
+          unauthorized++;
+          failedItems.add(k);
+          break;
+      }
+    };
+    const sendOne = async (t: { sub: SubRow; item: PushJobItem }): Promise<void> => {
+      const body = buildPushPayload({
+        notificationId: t.item.notificationId,
+        title: job.msg.title,
+        body: job.msg.body,
+        url: job.msg.url,
+        category: job.msg.category,
+        priority: job.msg.priority,
+        ts: job.msg.ts,
+        push: job.msg.push,
+      });
+      let outcome: PushOutcome;
+      try {
+        outcome = await sender.send(
+          { endpoint: t.sub.endpoint, p256dh: t.sub.p256dh, auth: t.sub.auth },
+          { body, ttlSeconds: ttlSecondsFor(job.msg.priority), urgency: urgencyFor(job.msg.priority) },
+        );
+      } catch {
+        outcome = { status: "retry", reason: "sender_error" };
+      }
+      handle(t, outcome);
+    };
+    const running = new Set<Promise<void>>();
     let cursor = 0;
     let yielded = false;
-
     while (cursor < targets.length) {
       if (!urgent && this.hasDueUrgent()) {
         yielded = true;
         break;
       }
-      const batch: typeof targets = [];
-      while (cursor < targets.length && batch.length < SEND_BATCH) {
-        const t = targets[cursor++];
-        const host = endpointHost(t.sub.endpoint);
-        const until = host ? (this.pausedUntilByHost.get(host) ?? 0) : 0;
-        if (until > this.deps.now()) {
-          deferred.push({ ...t, rateLimited: false, until });
-          continue;
-        }
-        batch.push(t);
+      if (running.size >= SEND_CONCURRENCY) {
+        await Promise.race(running);
+        continue;
       }
-      if (batch.length === 0) continue;
-      devices += batch.length;
-      const outcomes = await Promise.all(
-        batch.map(async (t): Promise<PushOutcome> => {
-          const body = buildPushPayload({
-            notificationId: t.item.notificationId,
-            title: job.msg.title,
-            body: job.msg.body,
-            url: job.msg.url,
-            category: job.msg.category,
-            priority: job.msg.priority,
-            ts: job.msg.ts,
-            push: job.msg.push,
-          });
-          try {
-            return await sender.send(
-              { endpoint: t.sub.endpoint, p256dh: t.sub.p256dh, auth: t.sub.auth },
-              { body, ttlSeconds: ttlSecondsFor(job.msg.priority), urgency: urgencyFor(job.msg.priority) },
-            );
-          } catch {
-            return { status: "retry", reason: "sender_error" };
-          }
-        }),
-      );
-      batch.forEach((t, idx) => {
-        const o = outcomes[idx];
-        const k = key(t.item);
-        switch (o.status) {
-          case "sent":
-            sentIds.push(t.sub.id);
-            sentItems.add(k);
-            break;
-          case "gone":
-            goneIds.push(t.sub.id);
-            failedItems.add(k);
-            break;
-          case "retry":
-            if (o.retryAfterSec !== undefined) {
-              const secs = Math.min(o.retryAfterSec, MAX_RETRY_AFTER_SEC);
-              const host = endpointHost(t.sub.endpoint);
-              const until = this.deps.now() + secs * 1000;
-              if (host) this.pausedUntilByHost.set(host, Math.max(this.pausedUntilByHost.get(host) ?? 0, until));
-              if (job.attempt === 0) deferred.push({ ...t, rateLimited: true, until });
-              else failedItems.add(k); // second 429: failed, no failureCount change
-            } else {
-              failedIds.push(t.sub.id);
-              failedItems.add(k);
-            }
-            break;
-          case "rejected":
-            failedIds.push(t.sub.id);
-            failedItems.add(k);
-            break;
-          case "unauthorized":
-            unauthorized++;
-            failedItems.add(k);
-            break;
-        }
+      const t = targets[cursor++];
+      const host = endpointHost(t.sub.endpoint);
+      const until = host ? (this.pausedUntilByHost.get(host) ?? 0) : 0;
+      if (until > this.deps.now()) {
+        deferred.push({ ...t, rateLimited: false, until });
+        continue;
+      }
+      devices++;
+      const p: Promise<void> = sendOne(t).finally(() => {
+        running.delete(p);
       });
+      running.add(p);
     }
-
+    await Promise.all(running);
+    const sendMs = this.deps.now() - sendStarted;
     // Targets not yet sent because the job yielded to an urgent job.
     const remainder = yielded ? targets.slice(cursor) : [];
 
     // Step 4: one write tx.
+    const writeStarted = this.deps.now();
     if (sentIds.length || goneIds.length || failedIds.length) {
       const at = new Date(this.deps.now());
       const cutoff = new Date(this.deps.now() - PRUNE_AFTER_MS);
@@ -513,6 +531,7 @@ export class PushDispatcher {
       }
     }
 
+    const writeTxMs = this.deps.now() - writeStarted;
     if (unauthorized > 0) {
       this.deps.log.error({ institutionId, devices: unauthorized }, "push.vapid_rejected");
     }
@@ -574,6 +593,11 @@ export class PushDispatcher {
         gone: goneIds.length,
         failed: failedIds.length + unauthorized,
         muted: mutedUsers.size,
+        queueWaitMs: job.enqueuedAt === undefined ? undefined : started - job.enqueuedAt,
+        readTxMs,
+        sendMs,
+        writeTxMs,
+        hosts: summarizeHosts(hostStats),
         ms: this.deps.now() - started,
       },
       "push.job",
@@ -581,6 +605,20 @@ export class PushDispatcher {
   }
 }
 
+type HostSummary = { n: number; p50Ms: number | null; max: number | null; statuses: Record<string, number> };
+function summarizeHosts(stats: Map<string, { ms: number[]; statuses: Record<string, number> }>): Record<string, HostSummary> {
+  const out: Record<string, HostSummary> = {};
+  for (const [host, s] of stats) {
+    const sorted = [...s.ms].sort((a, b) => a - b);
+    out[host] = {
+      n: Object.values(s.statuses).reduce((a, b) => a + b, 0),
+      p50Ms: sorted.length ? sorted[Math.floor((sorted.length - 1) / 2)] : null,
+      max: sorted.length ? sorted[sorted.length - 1] : null,
+      statuses: s.statuses,
+    };
+  }
+  return out;
+}
 function dedupeItems(items: PushJobItem[]): PushJobItem[] {
   const seen = new Set<string>();
   const out: PushJobItem[] = [];

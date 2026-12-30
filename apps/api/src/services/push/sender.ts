@@ -19,7 +19,14 @@ export interface PushMessage {
   urgency: PushUrgency;
 }
 
-export type PushOutcome =
+/** Measured send time. `host` is the push service hostname only, never the endpoint. */
+export interface PushTiming {
+  ms: number;
+  host: string | null;
+  statusCode?: number;
+}
+export type PushOutcome = PushOutcomeBase & { timing?: PushTiming };
+export type PushOutcomeBase =
   | { status: "sent" }
   /** 404/410: delete the subscription. */
   | { status: "gone" }

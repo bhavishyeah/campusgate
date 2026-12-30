@@ -24,7 +24,8 @@ export async function notificationRoutes(app: FastifyInstance) {
       Promise.all([
         tx.notification.findMany({
           where,
-          orderBy: { createdAt: "desc" },
+          // id tiebreaker: batch inserts share createdAt, so skip/take must be deterministic
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
           skip: (pageNum - 1) * limitNum,
           take: limitNum,
         }),
@@ -88,13 +89,16 @@ export async function notificationRoutes(app: FastifyInstance) {
   app.post("/read-all", async (request, reply) => {
     const { userId, institutionId } = request.user;
 
-    const result = await withTenant(institutionId, (tx) =>
-      tx.notification.updateMany({
+    const { updated, unreadCount } = await withTenant(institutionId, async (tx) => {
+      const result = await tx.notification.updateMany({
         where: { userId, read: false },
         data: { read: true },
-      }),
-    );
+      });
+      // Rows may arrive while this runs, so report the real remaining count.
+      const remaining = await tx.notification.count({ where: { userId, read: false } });
+      return { updated: result.count, unreadCount: remaining };
+    });
 
-    return reply.send({ success: true, updated: result.count, unreadCount: 0 });
+    return reply.send({ success: true, updated, unreadCount });
   });
 }

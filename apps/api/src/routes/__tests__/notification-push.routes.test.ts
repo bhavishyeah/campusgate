@@ -1,4 +1,5 @@
 import Fastify from "fastify";
+import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const store = vi.hoisted(() => ({
@@ -138,9 +139,13 @@ describe("auth and platform accounts (F3)", () => {
 
 describe("GET /push/config", () => {
   it("returns the public key when configured and nulls when disabled", async () => {
-    expect((await call(app, "GET", "/push/config", "u1")).json()).toEqual({ enabled: true, publicKey: "PUBKEY" });
+    expect((await call(app, "GET", "/push/config", "u1")).json()).toEqual({
+      enabled: true,
+      publicKey: "PUBKEY",
+      keyId: createHash("sha256").update("PUBKEY").digest("hex").slice(0, 12),
+    });
     setPushSender(new InMemoryPushSender(null));
-    expect((await call(app, "GET", "/push/config", "u1")).json()).toEqual({ enabled: false, publicKey: null });
+    expect((await call(app, "GET", "/push/config", "u1")).json()).toEqual({ enabled: false, publicKey: null, keyId: null });
   });
 });
 
@@ -299,9 +304,28 @@ describe("POST /push/test", () => {
     setPushSender(sender);
     const r = await call(app, "POST", "/push/test", "u1", {});
     expect(r.statusCode).toBe(200);
-    expect(r.json()).toEqual({ sent: 1, failed: 0, devices: [{ id: "a", deviceLabel: "dev-a", result: "sent" }] });
+    const j = r.json();
+    expect(j).toMatchObject({ sent: 1, failed: 0, urgency: "high", ttlSeconds: 21_600 });
+    expect(j.devices).toHaveLength(1);
+    expect(j.devices[0]).toMatchObject({
+      id: "a",
+      deviceLabel: "dev-a",
+      result: "sent",
+      status: "sent",
+      host: "fcm.googleapis.com",
+    });
+    expect(j.devices[0].message).toMatch(/^sent, accepted by push service in \d+ ms$/);
+    expect(j.devices[0].sendMs).toEqual(expect.any(Number));
+    expect(j.stages).toEqual({
+      subsQueryMs: expect.any(Number),
+      sendMs: expect.any(Number),
+      writeMs: expect.any(Number),
+      totalMs: expect.any(Number),
+    });
+    expect(j.payloadBytes).toBeGreaterThan(0);
+    expect(j.serverTs).toEqual(expect.any(Number));
     expect(sender.sent.map((s) => s.target.endpoint)).toEqual(["https://fcm.googleapis.com/fcm/send/u1a"]);
-    expect(JSON.stringify(r.json())).not.toMatch(/fcm\.googleapis|p256dh|auth/);
+    expect(JSON.stringify(j)).not.toMatch(/\/fcm\/send|u1a|p256dh|"auth"|endpoint/);
     const wire = JSON.parse(sender.sent[0].message.body);
     expect(wire).toMatchObject({ t: "CampusGate", b: "Test notification from CampusGate", c: "SYSTEM", p: "h" });
     expect(sender.sent[0].message.urgency).toBe("high");
@@ -309,7 +333,47 @@ describe("POST /push/test", () => {
     expect(store.subs.find((s) => s.id === "b")?.failureCount).toBe(2);
   });
   it("reports no devices", async () => {
-    expect((await call(app, "POST", "/push/test", "u1", {})).json()).toEqual({ sent: 0, failed: 0, devices: [] });
+    const j = (await call(app, "POST", "/push/test", "u1", {})).json();
+    expect(j).toMatchObject({ sent: 0, failed: 0, devices: [], hint: "no_device", urgency: "high" });
+  });
+  it("never lists or sends to another user's devices", async () => {
+    store.subs = [sub("b", "u2", "https://fcm.googleapis.com/fcm/send/u2b")];
+    const sender = new InMemoryPushSender("PUBKEY");
+    setPushSender(sender);
+    const j = (await call(app, "POST", "/push/test", "u1", {})).json();
+    expect(j.hint).toBe("no_device");
+    expect(j.devices).toEqual([]);
+    expect(sender.sent).toHaveLength(0);
+  });
+  it("explains each failure kind per device with status code and host, never the endpoint", async () => {
+    store.subs = [
+      sub("a", "u1", "https://fcm.googleapis.com/fcm/send/1"),
+      sub("b", "u1", "https://fcm.googleapis.com/fcm/send/2"),
+      sub("c", "u1", "https://fcm.googleapis.com/fcm/send/3"),
+    ];
+    const sender = new InMemoryPushSender("PUBKEY");
+    sender.respond = (t) => {
+      if (t.endpoint.endsWith("/1")) {
+        return { status: "unauthorized", reason: "status_403", timing: { ms: 12, host: "fcm.googleapis.com", statusCode: 403 } };
+      }
+      if (t.endpoint.endsWith("/2")) {
+        return { status: "rejected", reason: "status_400", timing: { ms: 8, host: "fcm.googleapis.com", statusCode: 400 } };
+      }
+      return { status: "retry", reason: "timeout", timing: { ms: 10_000, host: "fcm.googleapis.com" } };
+    };
+    setPushSender(sender);
+    const j = (await call(app, "POST", "/push/test", "u1", {})).json();
+    const byId = Object.fromEntries(j.devices.map((d: any) => [d.id, d]));
+    expect(byId.a).toMatchObject({
+      result: "failed",
+      status: "unauthorized",
+      statusCode: 403,
+      sendMs: 12,
+      message: "push service said 403 (VAPID key or subject mismatch)",
+    });
+    expect(byId.b).toMatchObject({ result: "failed", status: "rejected", statusCode: 400, message: "rejected (400)" });
+    expect(byId.c).toMatchObject({ result: "failed", status: "retry", statusCode: null, message: "temporary failure (timeout), retry" });
+    expect(JSON.stringify(j)).not.toMatch(/\/fcm\/send/);
   });
   it("reports failed and removes gone devices", async () => {
     store.subs = [sub("a", "u1", "https://fcm.googleapis.com/fcm/send/1"), sub("b", "u1", "https://fcm.googleapis.com/fcm/send/2")];

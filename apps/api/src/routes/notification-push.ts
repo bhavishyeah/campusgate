@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { createHash } from "node:crypto";
 import { privilegedPrisma, withTenant } from "@campusgate/db";
 import {
   NOTIFICATION_CATEGORIES,
@@ -13,6 +14,8 @@ import { getPushSender } from "../services/push/index.js";
 import { isAllowedPushEndpoint } from "../services/push/endpoint.js";
 import { buildPushPayload } from "../services/push/payload.js";
 import { ttlSecondsFor, urgencyFor } from "../services/push/categories.js";
+import { endpointHost } from "../services/push/endpoint.js";
+import type { PushOutcome } from "../services/push/sender.js";
 
 const MAX_DEVICES_PER_USER = 10;
 const FAILING_AT = 3;
@@ -95,7 +98,10 @@ export async function notificationPushRoutes(app: FastifyInstance) {
   app.get("/push/config", async (_request, reply) => {
     const sender = getPushSender();
     const enabled = sender.isConfigured();
-    return reply.send({ enabled, publicKey: enabled ? sender.publicKey() : null });
+    const publicKey = enabled ? sender.publicKey() : null;
+    // keyId lets the client detect a VAPID key mismatch without exposing anything new.
+    const keyId = publicKey ? createHash("sha256").update(publicKey).digest("hex").slice(0, 12) : null;
+    return reply.send({ enabled, publicKey, keyId });
   });
 
   // ─── SUBSCRIBE ─────────────────────────────────────────────────────────────
@@ -260,6 +266,7 @@ export async function notificationPushRoutes(app: FastifyInstance) {
   app.post("/push/test", async (request, reply) => {
     const { userId, institutionId } = request.user;
     if (!enforce(limiters.pushTest, userId, reply)) return;
+    const t0 = performance.now();
     const sender = getPushSender();
     if (!sender.isConfigured()) {
       return reply.status(503).send({ error: "Push notifications are not configured" });
@@ -271,41 +278,93 @@ export async function notificationPushRoutes(app: FastifyInstance) {
         select: { id: true, deviceLabel: true, endpoint: true, p256dh: true, auth: true },
       }),
     );
-    if (subs.length === 0) return reply.send({ sent: 0, failed: 0, devices: [] });
+    const subsQueryMs = Math.round(performance.now() - t0);
+    const urgency = urgencyFor("HIGH");
+    const ttlSeconds = ttlSecondsFor("HIGH");
+    if (subs.length === 0) {
+      request.log.info({ userId, devices: 0 }, "push.test");
+      return reply.send({
+        sent: 0,
+        failed: 0,
+        devices: [],
+        hint: "no_device",
+        stages: { subsQueryMs, sendMs: 0, writeMs: 0, totalMs: subsQueryMs },
+        urgency,
+        ttlSeconds,
+        payloadBytes: 0,
+        serverTs: Date.now(),
+      });
+    }
     const now = Date.now();
     const text = "Test notification from CampusGate";
-    const message = {
-      body: buildPushPayload({
-        notificationId: `test-${now}`,
-        title: "CampusGate",
-        body: text,
-        category: "SYSTEM",
-        priority: "HIGH",
-        ts: now,
-        push: { title: "CampusGate", body: text },
-      }),
-      ttlSeconds: ttlSecondsFor("HIGH"),
-      urgency: urgencyFor("HIGH"),
+    const body = buildPushPayload({
+      notificationId: `test-${now}`,
+      title: "CampusGate",
+      body: text,
+      category: "SYSTEM",
+      priority: "HIGH",
+      ts: now,
+      push: { title: "CampusGate", body: text },
+    });
+    const message = { body, ttlSeconds, urgency };
+    const payloadBytes = Buffer.byteLength(body);
+    type DeviceResult = {
+      id: string;
+      deviceLabel: string | null;
+      result: "sent" | "failed" | "removed";
+      status: "sent" | "gone" | "retry" | "rejected" | "unauthorized" | "error";
+      statusCode: number | null;
+      host: string | null;
+      sendMs: number;
+      message: string;
     };
-    const devices: Array<{ id: string; deviceLabel: string | null; result: "sent" | "failed" | "removed" }> = [];
-    const okIds: string[] = [];
-    const goneIds: string[] = [];
-    for (const s of subs) {
-      let result: "sent" | "failed" | "removed" = "failed";
-      try {
-        const out = await sender.send({ endpoint: s.endpoint, p256dh: s.p256dh, auth: s.auth }, message);
-        if (out.status === "sent") {
-          result = "sent";
-          okIds.push(s.id);
-        } else if (out.status === "gone") {
-          result = "removed";
-          goneIds.push(s.id);
+    const sendStarted = performance.now();
+    const devices: DeviceResult[] = await Promise.all(
+      subs.map(async (s): Promise<DeviceResult> => {
+        const started = performance.now();
+        let out: PushOutcome;
+        try {
+          out = await sender.send({ endpoint: s.endpoint, p256dh: s.p256dh, auth: s.auth }, message);
+        } catch {
+          out = { status: "retry", reason: "sender_error" };
         }
-      } catch {
-        // a provider fault is reported as failed
-      }
-      devices.push({ id: s.id, deviceLabel: s.deviceLabel, result });
-    }
+        const sendMs = out.timing?.ms ?? Math.round(performance.now() - started);
+        const statusCode = out.timing?.statusCode ?? null;
+        const host = out.timing?.host ?? endpointHost(s.endpoint);
+        const base = { id: s.id, deviceLabel: s.deviceLabel, statusCode, host, sendMs };
+        switch (out.status) {
+          case "sent":
+            return { ...base, result: "sent", status: "sent", message: `sent, accepted by push service in ${sendMs} ms` };
+          case "gone":
+            return { ...base, result: "removed", status: "gone", message: "expired and removed" };
+          case "unauthorized":
+            return {
+              ...base,
+              result: "failed",
+              status: "unauthorized",
+              message: `push service said ${statusCode ?? out.reason.replace("status_", "")} (VAPID key or subject mismatch)`,
+            };
+          case "rejected":
+            return {
+              ...base,
+              result: "failed",
+              status: "rejected",
+              message: `rejected (${statusCode ?? out.reason.replace("status_", "")})`,
+            };
+          default:
+            return {
+              ...base,
+              result: "failed",
+              status: "retry",
+              message: `temporary failure (${out.reason}), retry`,
+            };
+        }
+      }),
+    );
+    const sendMs = Math.round(performance.now() - sendStarted);
+    const okIds = devices.filter((d) => d.result === "sent").map((d) => d.id);
+    const goneIds = devices.filter((d) => d.result === "removed").map((d) => d.id);
+    const writeStarted = performance.now();
     await withTenant(institutionId, async (tx) => {
       if (okIds.length) {
         await tx.pushSubscription.updateMany({
@@ -315,9 +374,25 @@ export async function notificationPushRoutes(app: FastifyInstance) {
       }
       if (goneIds.length) await tx.pushSubscription.deleteMany({ where: { id: { in: goneIds }, userId } });
     }).catch(() => {});
-    return reply.send({ sent: okIds.length, failed: devices.length - okIds.length, devices });
+    const writeMs = Math.round(performance.now() - writeStarted);
+    const totalMs = Math.round(performance.now() - t0);
+    const rejected = devices.filter((d) => d.status === "unauthorized").length;
+    if (rejected > 0) request.log.error({ userId, devices: rejected }, "push.vapid_rejected");
+    request.log.info(
+      { userId, devices: devices.length, sent: okIds.length, removed: goneIds.length, subsQueryMs, sendMs, writeMs, totalMs },
+      "push.test",
+    );
+    return reply.send({
+      sent: okIds.length,
+      failed: devices.length - okIds.length,
+      devices,
+      stages: { subsQueryMs, sendMs, writeMs, totalMs },
+      urgency,
+      ttlSeconds,
+      payloadBytes,
+      serverTs: Date.now(),
+    });
   });
-
   // ─── PREFERENCES ───────────────────────────────────────────────────────────
   app.get("/preferences", async (request, reply) => {
     const { userId, institutionId } = request.user;

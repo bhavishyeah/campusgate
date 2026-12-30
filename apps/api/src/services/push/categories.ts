@@ -61,7 +61,10 @@ export function priorityFor(type: string, category: NotificationCategoryOrEmerge
 }
 
 export function urgencyFor(priority: NotificationPriority): PushUrgency {
-  return priority === "NORMAL" ? "normal" : "high";
+  // Every push is a user-visible notification that must wake the device; "normal"
+  // lets Android Doze / OEM battery managers batch it for minutes.
+  void priority;
+  return "high";
 }
 
 export function ttlSecondsFor(priority: NotificationPriority): number {

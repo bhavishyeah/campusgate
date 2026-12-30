@@ -6,7 +6,7 @@ vi.mock("web-push", () => ({ default: { sendNotification: (...a: unknown[]) => s
 
 import { createPushSenderFromEnv, getPushSender, setPushSender, WebPushSender } from "../index.js";
 import { InMemoryPushSender, UnconfiguredPushSender } from "../sender.js";
-import { mapWebPushError } from "../webpush.js";
+import { buildSendOptions, mapWebPushError } from "../webpush.js";
 
 function vapid() {
   const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
@@ -73,45 +73,74 @@ describe("WebPushSender outcome mapping", () => {
 
   it("sent on success and passes per-call vapid details, ttl and urgency", async () => {
     sendNotification.mockResolvedValueOnce({ statusCode: 201 });
-    expect(await sender.send(target, message)).toEqual({ status: "sent" });
+    expect(await sender.send(target, message)).toMatchObject({
+      status: "sent",
+      timing: { host: "fcm.googleapis.com", statusCode: 201, ms: expect.any(Number) },
+    });
+    expect(sendNotification).toHaveBeenCalledTimes(1);
     const [sub, body, opts] = sendNotification.mock.calls[0];
     expect(sub).toEqual({ endpoint: target.endpoint, keys: { p256dh: "pk", auth: "ak" } });
     expect(body).toBe("{}");
     expect(opts).toMatchObject({ TTL: 60, urgency: "normal", timeout: 10_000, vapidDetails: { subject: "mailto:a@b.c" } });
+    expect(opts.agent).toBeDefined();
   });
 
   it.each([
     [404, { status: "gone" }],
     [410, { status: "gone" }],
-    [500, { status: "retry", reason: "status_500" }],
-    [503, { status: "retry", reason: "status_503" }],
     [413, { status: "rejected", reason: "payload_too_large" }],
     [400, { status: "rejected", reason: "status_400" }],
     [401, { status: "unauthorized", reason: "status_401" }],
     [403, { status: "unauthorized", reason: "status_403" }],
   ])("maps %i", async (code, expected) => {
     fail(code);
-    expect(await sender.send(target, message)).toEqual(expected);
+    expect(await sender.send(target, message)).toMatchObject(expected);
+    expect(sendNotification).toHaveBeenCalledTimes(1);
+  });
+  it.each([500, 503])("%i is retried once and a success on retry is sent", async (code) => {
+    fail(code);
+    sendNotification.mockResolvedValueOnce({ statusCode: 201 });
+    expect(await sender.send(target, message)).toMatchObject({ status: "sent" });
+    expect(sendNotification).toHaveBeenCalledTimes(2);
+  });
+  it("a persistent 503 is retried exactly once then reported as a retry outcome", async () => {
+    fail(503);
+    fail(503);
+    expect(await sender.send(target, message)).toMatchObject({ status: "retry", reason: "status_503", timing: { statusCode: 503 } });
+    expect(sendNotification).toHaveBeenCalledTimes(2);
+  });
+  it("a network error is retried once", async () => {
+    sendNotification.mockRejectedValueOnce(Object.assign(new Error("x"), { code: "ECONNRESET" }));
+    sendNotification.mockResolvedValueOnce({ statusCode: 201 });
+    expect(await sender.send(target, message)).toMatchObject({ status: "sent" });
+    expect(sendNotification).toHaveBeenCalledTimes(2);
+  });
+  it("buildSendOptions carries ttl, urgency, timeout, keep-alive agent and vapid", () => {
+    const v = { subject: "mailto:a@b.c", publicKey: "pub", privateKey: "priv" };
+    const o = buildSendOptions(v, { body: "{}", ttlSeconds: 123, urgency: "high" });
+    expect(o).toMatchObject({ TTL: 123, urgency: "high", timeout: 10_000, vapidDetails: v });
+    expect(o.agent.options.keepAlive).toBe(true);
   });
 
   it("429 honours Retry-After capped at 60 s", async () => {
     fail(429, { "retry-after": "20" });
-    expect(await sender.send(target, message)).toEqual({ status: "retry", retryAfterSec: 20, reason: "status_429" });
+    expect(await sender.send(target, message)).toMatchObject({ status: "retry", retryAfterSec: 20, reason: "status_429" });
+    expect(sendNotification).toHaveBeenCalledTimes(1);
     fail(429, { "retry-after": "9999" });
     expect(await sender.send(target, message)).toMatchObject({ retryAfterSec: 60 });
     fail(429);
-    expect(await sender.send(target, message)).toEqual({ status: "retry", reason: "status_429" });
+    expect(await sender.send(target, message)).toMatchObject({ status: "retry", reason: "status_429" });
   });
 
   it("network and timeout errors are retries and never leak the endpoint", async () => {
-    sendNotification.mockRejectedValueOnce(Object.assign(new Error("connect ECONNRESET https://fcm.googleapis.com/x"), { code: "ECONNRESET" }));
+    sendNotification.mockRejectedValue(Object.assign(new Error("connect ECONNRESET https://fcm.googleapis.com/x"), { code: "ECONNRESET" }));
     const a = await sender.send(target, message);
-    sendNotification.mockRejectedValueOnce(Object.assign(new Error("t"), { code: "ETIMEDOUT" }));
+    sendNotification.mockRejectedValue(Object.assign(new Error("t"), { code: "ETIMEDOUT" }));
     const b = await sender.send(target, message);
-    expect(a).toEqual({ status: "retry", reason: "network" });
-    expect(b).toEqual({ status: "retry", reason: "timeout" });
-    fail(500);
-    expect(JSON.stringify(await sender.send(target, message))).not.toMatch(/SECRET|googleapis/);
+    expect(a).toMatchObject({ status: "retry", reason: "network" });
+    expect(b).toMatchObject({ status: "retry", reason: "timeout" });
+    sendNotification.mockRejectedValue(Object.assign(new Error("boom https://fcm.googleapis.com/fcm/send/SECRET"), { statusCode: 500 }));
+    expect(JSON.stringify(await sender.send(target, message))).not.toMatch(/SECRET|fcm\/send/);
   });
 
   it("mapWebPushError tolerates odd input", () => {

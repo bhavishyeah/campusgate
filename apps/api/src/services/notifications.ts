@@ -5,6 +5,7 @@ import { categoryForType, priorityFor } from "./push/categories.js";
 import type { NotificationCategoryOrEmergency, NotificationPriority } from "./push/categories.js";
 import { getPushDispatcher, type DeliveryEvent } from "./push/dispatcher.js";
 import { getPushSender } from "./push/index.js";
+import { runAfterCommit } from "./after-commit.js";
 
 export interface NotificationPayload {
   title: string;
@@ -64,7 +65,21 @@ type NotificationRow = {
   createdAt: Date;
 };
 
+/**
+ * Schedules WebSocket sends and push enqueue for after the owning tenant
+ * transaction commits (immediately when `db` is not a transaction), so the push
+ * job can always read the rows and nothing is sent for a rolled-back insert.
+ */
 function afterInsert(
+  rows: NotificationRow[],
+  institutionId: string,
+  payload: NotificationPayload,
+  opts: NotifyOptions,
+  db: unknown,
+): void {
+  runAfterCommit(db, () => deliver(rows, institutionId, payload, opts));
+}
+function deliver(
   rows: NotificationRow[],
   institutionId: string,
   payload: NotificationPayload,
@@ -134,7 +149,7 @@ export async function notifyUser(
       data: payload.data || {},
     },
   });
-  afterInsert([notification as NotificationRow], user.institutionId, payload, opts);
+  afterInsert([notification as NotificationRow], user.institutionId, payload, opts, db);
   return notification;
 }
 
@@ -186,7 +201,7 @@ export async function notifyUsers(
     rows.push(...(created as NotificationRow[]));
   }
 
-  afterInsert(rows, institutionId, payload, opts);
+  afterInsert(rows, institutionId, payload, opts, db);
   return {
     batchId,
     recipients: rows.map((r) => ({ userId: r.userId, notificationId: r.id })),

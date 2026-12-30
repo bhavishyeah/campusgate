@@ -6,6 +6,7 @@ import {
   backoffMs,
   MAX_PENDING_ITEMS,
   PushDispatcher,
+  SEND_CONCURRENCY,
   type DeliveryEvent,
   type NewPushJob,
 } from "../dispatcher.js";
@@ -256,7 +257,7 @@ describe("PushDispatcher", () => {
     expect(h.events).toEqual([{ notificationId: "n1", userId: "u1", result: "pushed" }]);
   });
 
-  it("drops rows still missing after visAttempt 5 with push.job.rows_missing", async () => {
+  it("drops rows still missing after the last visibility attempt with push.job.rows_missing", async () => {
     const h = harness();
     h.addSub("s1", "u1", FCM("1"));
     h.d.enqueue(h.job([["n1", "u1"]]));
@@ -264,7 +265,7 @@ describe("PushDispatcher", () => {
     expect(h.sender.sent).toHaveLength(0);
     expect(h.events).toEqual([{ notificationId: "n1", userId: "u1", result: "dropped" }]);
     expect(h.s.logs.filter((l) => l.msg === "push.job.rows_missing")).toHaveLength(1);
-    expect(h.s.logs.find((l) => l.msg === "push.job.rows_missing")!.obj).toMatchObject({ missing: 1, attempts: 6 });
+    expect(h.s.logs.find((l) => l.msg === "push.job.rows_missing")!.obj).toMatchObject({ missing: 1, attempts: 8 });
   });
 
   it("F1: an already-read row is never retried or logged as missing", async () => {
@@ -317,7 +318,7 @@ describe("PushDispatcher", () => {
     expect(sentAt[FCM("1")]).toBeGreaterThanOrEqual(t0 + 30_000);
     expect(h.s.subs.every((x) => x.failureCount === 0)).toBe(true);
     expect(h.events.map((e) => `${e.userId}:${e.result}`).sort()).toEqual(["uA:pushed", "uB:pushed"]);
-    expect(JSON.stringify(h.s.logs)).not.toContain("fcm.googleapis.com");
+    expect(JSON.stringify(h.s.logs)).not.toContain("/fcm/send");
   });
 
   it("F2: a second 429 for the same item is reported failed with no failureCount change", async () => {
@@ -363,7 +364,7 @@ describe("PushDispatcher", () => {
     expect(JSON.parse(h.sender.sent[0].message.body).id).toBe("e1");
   });
 
-  it("a running NORMAL job yields to an urgent job after a 16-send batch", async () => {
+  it("a running NORMAL job yields to an urgent job as soon as it is due", async () => {
     const h = harness();
     const items: Array<[string, string]> = [];
     for (let i = 0; i < 40; i++) {
@@ -385,11 +386,11 @@ describe("PushDispatcher", () => {
     await h.d.idle();
     const order = h.sender.sent.map((x) => JSON.parse(x.message.body).id as string);
     expect(order).toHaveLength(41);
-    expect(order.indexOf("e1")).toBe(16);
+    expect(order.indexOf("e1")).toBe(1);
     expect(new Set(order).size).toBe(41);
   });
 
-  it("never exceeds 16 concurrent sends", async () => {
+  it("never exceeds SEND_CONCURRENCY in-flight sends", async () => {
     const h = harness();
     const items: Array<[string, string]> = [];
     for (let i = 0; i < 50; i++) {
@@ -409,7 +410,51 @@ describe("PushDispatcher", () => {
     h.d.enqueue(h.job(items));
     await h.d.idle();
     expect(h.sender.sent).toHaveLength(50);
-    expect(peak).toBe(16);
+    expect(peak).toBe(SEND_CONCURRENCY);
+  });
+  it("a slow send does not delay the others (rolling pool, no lock-step batches)", async () => {
+    const h = harness();
+    const items: Array<[string, string]> = [];
+    for (let i = 0; i < 40; i++) {
+      h.addNotification(`n${i}`, `u${i}`);
+      h.addSub(`s${i}`, `u${i}`, FCM(`n${i}`));
+      items.push([`n${i}`, `u${i}`]);
+    }
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    let calls = 0;
+    h.sender.respond = async () => {
+      // the first send hangs until every other device has been attempted
+      if (++calls === 1) await gate;
+      else if (calls === 40) release();
+      return { status: "sent" };
+    };
+    h.d.enqueue(h.job(items));
+    await h.d.idle();
+    expect(h.sender.sent).toHaveLength(40);
+    expect(h.events.every((e) => e.result === "pushed")).toBe(true);
+  });
+  it("logs stage timings and per-host status counts without endpoints", async () => {
+    const h = harness();
+    h.addNotification("n1", "u1");
+    h.addNotification("n2", "u2");
+    h.addSub("s1", "u1", FCM("secret-1"));
+    h.addSub("s2", "u2", FCM("secret-2"));
+    h.sender.respond = (t) =>
+      t.endpoint.endsWith("secret-1")
+        ? { status: "sent", timing: { ms: 40, host: "fcm.googleapis.com", statusCode: 201 } }
+        : { status: "rejected", reason: "status_400", timing: { ms: 90, host: "fcm.googleapis.com", statusCode: 400 } };
+    h.d.enqueue(h.job([["n1", "u1"], ["n2", "u2"]]));
+    await h.d.idle();
+    const line = h.s.logs.find((l) => l.msg === "push.job")!.obj;
+    expect(line).toMatchObject({
+      queueWaitMs: expect.any(Number),
+      readTxMs: expect.any(Number),
+      sendMs: expect.any(Number),
+      writeTxMs: expect.any(Number),
+      hosts: { "fcm.googleapis.com": { n: 2, p50Ms: 40, max: 90, statuses: { "201": 1, "400": 1 } } },
+    });
+    expect(JSON.stringify(h.s.logs)).not.toMatch(/secret-/);
   });
 
   it("drops new jobs on overflow (warn once), but accepts EMERGENCY while urgent has room", async () => {
@@ -465,7 +510,7 @@ describe("PushDispatcher", () => {
     h.d.enqueue(h.job([["n1", "u1"]]));
     await h.d.idle();
     expect(h.s.subs[0].failureCount).toBe(1);
-    expect(JSON.stringify(h.s.logs)).not.toMatch(/secret-token|googleapis/);
+    expect(JSON.stringify(h.s.logs)).not.toMatch(/secret-token|\/fcm\/send/);
   });
 
   it("drain resolves after the current job and stops further jobs", async () => {

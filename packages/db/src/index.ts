@@ -1,4 +1,5 @@
 import { PrismaClient, Prisma } from "@prisma/client";
+import { registerTransaction, flushAfterCommit, discardAfterCommit } from "./after-commit.js";
 
 const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;
@@ -75,6 +76,7 @@ if (process.env.NODE_ENV !== "production")
 export type DbClient = PrismaClient | Prisma.TransactionClient;
 
 export * from "@prisma/client";
+export { runAfterCommit } from "./after-commit.js";
 export type { PrismaClient } from "@prisma/client";
 
 /**
@@ -100,13 +102,21 @@ export async function withTenant<T>(
   institutionId: string,
   fn: (tx: Prisma.TransactionClient) => Promise<T>,
 ): Promise<T> {
-  return prisma.$transaction(
+  let committedTx: object | null = null;
+  const result = await prisma.$transaction(
     async (tx) => {
-      await tx.$executeRawUnsafe(
-        `SELECT set_config('app.current_institution_id', $1, true)`,
-        institutionId,
-      );
-      return fn(tx);
+      registerTransaction(tx);
+      committedTx = tx;
+      try {
+        await tx.$executeRawUnsafe(
+          `SELECT set_config('app.current_institution_id', $1, true)`,
+          institutionId,
+        );
+        return await fn(tx);
+      } catch (err) {
+        discardAfterCommit(tx);
+        throw err;
+      }
     },
     {
       // A whole tenant request runs inside this interactive transaction. The
@@ -117,7 +127,13 @@ export async function withTenant<T>(
       maxWait: 15000,
       timeout: 30000,
     },
-  );
+  ).catch((err) => {
+    // Commit itself can fail after fn resolved: never fire hooks then.
+    if (committedTx) discardAfterCommit(committedTx);
+    throw err;
+  });
+  if (committedTx) flushAfterCommit(committedTx);
+  return result;
 }
 
 /**
