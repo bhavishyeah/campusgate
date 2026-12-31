@@ -26,6 +26,12 @@ export interface NotifyOptions {
   push?: false | { title?: string; body?: string };
   /** Called after the push job settles (later phases: delivery rows). */
   onDelivery?: (events: DeliveryEvent[]) => void | Promise<void>;
+  /**
+   * notifyUser only. Skips the recipient lookup. Pass it ONLY when userId came from a
+   * query already scoped to this institution (the lookup is what proves the recipient
+   * belongs to the tenant; notifications.userId has no FK). Omitted = lookup, as before.
+   */
+  institutionId?: string;
 }
 
 export interface NotifyUsersResult {
@@ -131,25 +137,30 @@ export async function notifyUser(
   opts: NotifyOptions = {},
 ) {
   // Derive the tenant from the recipient user (notifications are tenant-owned).
-  const user = await db.user.findUnique({
-    where: { id: userId },
-    select: { institutionId: true },
-  });
-  if (!user) {
-    throw new Error(`notifyUser: user ${userId} not found`);
+  // Skipped when the caller already holds an institution-scoped userId (opts.institutionId).
+  let institutionId = opts.institutionId;
+  if (!institutionId) {
+    const user = await db.user.findUnique({
+      where: { id: userId },
+      select: { institutionId: true },
+    });
+    if (!user) {
+      throw new Error(`notifyUser: user ${userId} not found`);
+    }
+    institutionId = user.institutionId;
   }
   // Persist notification
   const notification = await db.notification.create({
     data: {
       userId,
-      institutionId: user.institutionId,
+      institutionId,
       title: payload.title,
       body: payload.body,
       type: payload.type,
       data: payload.data || {},
     },
   });
-  afterInsert([notification as NotificationRow], user.institutionId, payload, opts, db);
+  afterInsert([notification as NotificationRow], institutionId, payload, opts, db);
   return notification;
 }
 

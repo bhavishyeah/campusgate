@@ -245,7 +245,6 @@ export async function guardRoutes(app: FastifyInstance) {
         student: { include: { department: true } },
         reason: true,
         approvedBy: true,
-        gateEvents: { include: { gate: true } },
       },
     });
 
@@ -307,6 +306,7 @@ export async function guardRoutes(app: FastifyInstance) {
               data: { passId: pass.id },
             },
             tx,
+            { institutionId },
           );
         }
       }
@@ -509,8 +509,8 @@ export async function guardRoutes(app: FastifyInstance) {
     ;(async () => {
       try {
         await withTenant(institutionId, async (tx) => {
-          const passInfo = await tx.gatePass.findUnique({
-            where: { id: parsed.data.passId },
+          const passInfo = await tx.gatePass.findFirst({
+            where: { id: parsed.data.passId, student: { user: { institutionId } } },
             select: { passNumber: true, student: { select: { userId: true } } },
           });
           if (passInfo) {
@@ -523,6 +523,7 @@ export async function guardRoutes(app: FastifyInstance) {
                 data: { passId: parsed.data.passId },
               },
               tx,
+              { institutionId },
             );
           }
         });
@@ -676,6 +677,7 @@ export async function guardRoutes(app: FastifyInstance) {
               data: { passId: parsed.data.passId },
             },
             tx,
+            { institutionId },
           );
 
           // Check exclusion rules: don't record snapshot for emergency override passes (Req 11.2)
