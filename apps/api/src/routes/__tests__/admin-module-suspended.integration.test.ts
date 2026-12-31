@@ -8,6 +8,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // guard must 403 BEFORE the handler runs, the same way the student/hod/guard
 // routes already do (design §5.5 / §7.3). This closes the wiring gap where the
 // two admin routes carried requirePermission but not requireModuleActive.
+// authenticate's single raw read, rebuilt from this suite's user/membership mocks.
+vi.mock("../../middleware/auth-row.js", async () => {
+  const { privilegedPrisma } = await import("@campusgate/db");
+  const { authRowFromMocks } = await import("./helpers/auth-row-from-mocks.js");
+  return { loadAuthRow: (userId: string) => authRowFromMocks(privilegedPrisma, userId) };
+});
 vi.mock("@campusgate/db", () => {
   const prisma = {
     user: { findUnique: vi.fn() },

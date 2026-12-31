@@ -13,6 +13,12 @@ const db = vi.hoisted(() => ({
   institutionMembership: { findUnique: vi.fn() },
   session: { findFirst: vi.fn(), update: vi.fn() },
 }));
+// authenticate's single raw read, rebuilt from this suite's user/membership mocks.
+vi.mock("../../middleware/auth-row.js", async () => {
+  const { privilegedPrisma } = await import("@campusgate/db");
+  const { authRowFromMocks } = await import("./helpers/auth-row-from-mocks.js");
+  return { loadAuthRow: (userId: string) => authRowFromMocks(privilegedPrisma, userId) };
+});
 vi.mock("@campusgate/db", () => ({ privilegedPrisma: db, prisma: db, withTenant: vi.fn(), Prisma: {} }));
 
 import { ROLE_PERMISSIONS } from "@campusgate/shared";

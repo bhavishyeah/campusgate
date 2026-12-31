@@ -2,6 +2,7 @@ import type { FastifyRequest, FastifyReply } from "fastify";
 import { privilegedPrisma, type UserRole } from "@campusgate/db";
 import { ROLE_PERMISSIONS } from "@campusgate/shared";
 import { resolvePermissions } from "../services/authz-engine.js";
+import { loadAuthRow, type AuthRow } from "./auth-row.js";
 
 // Extend Fastify's JWT types. During the Phase-0 transition the token carries
 // BOTH the legacy `role` claim and the new membership/roles/permissions shape
@@ -102,22 +103,23 @@ export async function authenticate(
     }
   }
 
-  const dbUser = await privilegedPrisma.user.findUnique({
-    where: { id: tokenUser.userId },
-    select: {
-      id: true,
-      role: true,
-      institutionId: true,
-      accountStatus: true,
-      institution: { select: { status: true } },
-    },
-  });
+  // One statement for user + institution + this institution's membership +
+  // roles + permissions (previously 2 awaits, 7 statements). Runs on
+  // privilegedPrisma: no tenant GUC exists yet and these are RLS tables (§6.3).
+  let dbUser: AuthRow | undefined;
+  try {
+    [dbUser] = await loadAuthRow(tokenUser.userId);
+  } catch (err) {
+    // Fail-closed: never attach request.auth on a DB error (§6.3).
+    request.log.error({ err, userId: tokenUser.userId }, "authenticate: membership load failed");
+    return reply.status(500).send({ error: "Internal Server Error" });
+  }
 
   if (!dbUser || dbUser.accountStatus !== "ACTIVE") {
     return reply.status(401).send({ error: "Unauthorized" });
   }
 
-  if (dbUser.institution.status !== "ACTIVE") {
+  if (dbUser.institutionStatus !== "ACTIVE") {
     return reply.status(403).send({ error: "Institution is suspended" });
   }
 
@@ -150,35 +152,19 @@ export async function authenticate(
     return;
   }
 
-  // ─── Tenant actor branch: load the membership (pre-tenant-context) ─────────
-  // These reads MUST run on privilegedPrisma: there is no tenant GUC yet and the
-  // membership/role tables are RLS tables that would fail-closed otherwise (§6.3).
-  let membership;
-  try {
-    membership = await privilegedPrisma.institutionMembership.findUnique({
-      where: { userId_institutionId: { userId: dbUser.id, institutionId: dbUser.institutionId } },
-      select: {
-        id: true,
-        membershipStatus: true,
-        permissionsVersion: true,
-        departmentScope: true,
-        roles: {
-          select: {
-            role: {
-              select: {
-                key: true,
-                permissions: { select: { permission: { select: { key: true } } } },
-              },
-            },
-          },
-        },
-      },
-    });
-  } catch (err) {
-    // Fail-closed: never attach request.auth on a DB error (§6.3).
-    request.log.error({ err, userId: dbUser.id }, "authenticate: membership load failed");
-    return reply.status(500).send({ error: "Internal Server Error" });
-  }
+  // ─── Tenant actor branch: the membership came from the same read above ─────
+  // It is the (userId, user's own institutionId) membership, unique by
+  // @@unique([userId, institutionId]); null when none exists.
+  const membership =
+    dbUser.membershipId === null
+      ? null
+      : {
+          id: dbUser.membershipId,
+          membershipStatus: dbUser.membershipStatus,
+          permissionsVersion: dbUser.permissionsVersion as number,
+          departmentScope: dbUser.departmentScope,
+          roles: dbUser.roles,
+        };
 
   if (!membership) {
     request.log.warn({ userId: dbUser.id }, "authenticate: no active membership for user");

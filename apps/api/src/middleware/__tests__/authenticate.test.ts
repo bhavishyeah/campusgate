@@ -7,6 +7,7 @@ vi.mock("@campusgate/db", () => {
     session: { findFirst: vi.fn(), update: vi.fn() },
     user: { findUnique: vi.fn() },
     institutionMembership: { findUnique: vi.fn() },
+    $queryRaw: vi.fn(),
   };
   return {
     prisma,
@@ -25,6 +26,7 @@ const mocked = prisma as unknown as {
   session: { findFirst: MockFn; update: MockFn };
   user: { findUnique: MockFn };
   institutionMembership: { findUnique: MockFn };
+  $queryRaw: MockFn;
 };
 
 // Build the membership roles[].role.permissions[].permission.key shape from a
@@ -57,26 +59,35 @@ interface MembershipRow {
 
 // Single place that knows how the DB reads are shaped, so every test below
 // pins behaviour independently of the number of statements authenticate uses.
+// authenticate reads user + institution + own-institution membership + roles +
+// permissions in ONE parameterised $queryRaw row (null membership columns when
+// there is no membership; no row when the user does not exist).
 function mockDb(
   user: UserRow | null,
   membership?: MembershipRow | null | Error,
 ) {
-  mocked.user.findUnique.mockResolvedValue(
-    user && {
-      id: user.id,
-      role: user.role,
-      institutionId: user.institutionId,
-      accountStatus: user.accountStatus ?? "ACTIVE",
-      institution: { status: user.institutionStatus ?? "ACTIVE" },
-    },
-  );
   if (membership instanceof Error) {
-    mocked.institutionMembership.findUnique.mockRejectedValue(membership);
-  } else {
-    mocked.institutionMembership.findUnique.mockResolvedValue(
-      membership ? { departmentScope: null, ...membership } : null,
-    );
+    mocked.$queryRaw.mockRejectedValue(membership);
+    return;
   }
+  mocked.$queryRaw.mockResolvedValue(
+    user
+      ? [
+          {
+            id: user.id,
+            role: user.role,
+            institutionId: user.institutionId,
+            accountStatus: user.accountStatus ?? "ACTIVE",
+            institutionStatus: user.institutionStatus ?? "ACTIVE",
+            membershipId: membership?.id ?? null,
+            membershipStatus: membership?.membershipStatus ?? null,
+            permissionsVersion: membership?.permissionsVersion ?? null,
+            departmentScope: membership?.departmentScope ?? null,
+            roles: membership?.roles ?? [],
+          },
+        ]
+      : [],
+  );
 }
 
 let seen: { auth: unknown; tenant: unknown };
@@ -209,6 +220,7 @@ describe("authenticate pipeline", () => {
       expectNoAuth();
     }
     expect(mocked.session.findFirst).not.toHaveBeenCalled();
+    expect(mocked.$queryRaw).not.toHaveBeenCalled();
     expect(mocked.user.findUnique).not.toHaveBeenCalled();
   });
 
@@ -222,6 +234,7 @@ describe("authenticate pipeline", () => {
     expect(mocked.session.findFirst).toHaveBeenCalledWith(
       expect.objectContaining({ where: { jti: "j1", revoked: false } }),
     );
+    expect(mocked.$queryRaw).not.toHaveBeenCalled();
     expect(mocked.user.findUnique).not.toHaveBeenCalled();
     expect(mocked.institutionMembership.findUnique).not.toHaveBeenCalled();
   });
@@ -391,6 +404,42 @@ describe("authenticate pipeline", () => {
     expect(body.auth.membershipId).toBe("m1");
     expect(body.auth.roles).toEqual(["GUARDIAN"]);
     expect(body.tenant).toEqual({ institutionId: "inst-1" });
+  });
+
+  it("statement count: session.findFirst once, one $queryRaw, no Prisma user/membership reads", async () => {
+    const app = await makeApp();
+    mockDb(student, activeMembership());
+    mocked.session.findFirst.mockResolvedValue({ id: "s", expiresAt: new Date(), lastActiveAt: new Date() });
+    const res = await get(app, sign(app, claims({ jti: "j1" })));
+    expect(res.statusCode).toBe(200);
+    expect(mocked.session.findFirst).toHaveBeenCalledTimes(1);
+    expect(mocked.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(mocked.user.findUnique).not.toHaveBeenCalled();
+    expect(mocked.institutionMembership.findUnique).not.toHaveBeenCalled();
+    expect(mocked.session.update).not.toHaveBeenCalled();
+  });
+
+  it("the read binds only the token userId and scopes the membership to the user's own institution", async () => {
+    const app = await makeApp();
+    mockDb(student, activeMembership());
+    await get(app, sign(app, claims({ userId: "u1" })));
+    const [strings, ...values] = mocked.$queryRaw.mock.calls[0];
+    expect(values).toEqual(["u1"]);
+    const sql = (strings as string[]).join("?").replace(/\s+/g, " ");
+    expect(sql).toContain('m."userId" = u."id" AND m."institutionId" = u."institutionId"');
+    expect(sql).toContain('WHERE u."id" = ?');
+  });
+
+  it("SUPER_ADMIN does not depend on a membership (a suspended one is ignored)", async () => {
+    const app = await makeApp();
+    mockDb(
+      { id: "u-super", role: "SUPER_ADMIN", institutionId: "inst-platform" },
+      activeMembership({ membershipStatus: "SUSPENDED" }),
+    );
+    const res = await get(app, sign(app, claims({ userId: "u-super", role: "SUPER_ADMIN" })));
+    expect(res.statusCode).toBe(200);
+    expect(res.json().auth.membershipId).toBeNull();
+    expect(res.json().tenant).toBeNull();
   });
 
   describe("lastActiveAt throttle", () => {
