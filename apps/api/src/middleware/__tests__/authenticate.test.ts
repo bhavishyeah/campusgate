@@ -38,12 +38,64 @@ function membershipRoles(...roleKeys: string[]) {
   }));
 }
 
+const sortedPerms = (key: string) => [...new Set(ROLE_PERMISSIONS[key] ?? [])].sort();
+
+interface UserRow {
+  id: string;
+  role: string;
+  institutionId: string;
+  accountStatus?: string;
+  institutionStatus?: string;
+}
+interface MembershipRow {
+  id: string;
+  membershipStatus: string;
+  permissionsVersion: number;
+  departmentScope?: string | null;
+  roles: ReturnType<typeof membershipRoles>;
+}
+
+// Single place that knows how the DB reads are shaped, so every test below
+// pins behaviour independently of the number of statements authenticate uses.
+function mockDb(
+  user: UserRow | null,
+  membership?: MembershipRow | null | Error,
+) {
+  mocked.user.findUnique.mockResolvedValue(
+    user && {
+      id: user.id,
+      role: user.role,
+      institutionId: user.institutionId,
+      accountStatus: user.accountStatus ?? "ACTIVE",
+      institution: { status: user.institutionStatus ?? "ACTIVE" },
+    },
+  );
+  if (membership instanceof Error) {
+    mocked.institutionMembership.findUnique.mockRejectedValue(membership);
+  } else {
+    mocked.institutionMembership.findUnique.mockResolvedValue(
+      membership ? { departmentScope: null, ...membership } : null,
+    );
+  }
+}
+
+let seen: { auth: unknown; tenant: unknown };
+
 async function makeApp() {
   const app = Fastify();
   await app.register(jwt, { secret: "test-secret" });
+  // Record what authenticate left on the request, including on failures.
+  app.addHook("onResponse", async (request) => {
+    seen = { auth: request.auth, tenant: request.tenant };
+  });
   // Echo the resolved auth/tenant so assertions can inspect them.
   app.get("/probe", { preHandler: [authenticate] }, async (request, reply) =>
-    reply.send({ auth: request.auth, tenant: request.tenant ?? null, legacyRole: request.user.role }),
+    reply.send({
+      auth: request.auth,
+      tenant: request.tenant ?? null,
+      legacyRole: request.user.role,
+      user: request.user,
+    }),
   );
   return app;
 }
@@ -52,212 +104,298 @@ function sign(app: Awaited<ReturnType<typeof makeApp>>, payload: Record<string, 
   return app.jwt.sign(payload as any);
 }
 
+function claims(over: Record<string, unknown> = {}) {
+  return {
+    userId: "u1",
+    membershipId: "m1",
+    institutionId: "inst-1",
+    roles: ["STUDENT"],
+    permissions: sortedPerms("STUDENT"),
+    permissionsVersion: 1,
+    role: "STUDENT",
+    ...over,
+  };
+}
+
+async function get(app: Awaited<ReturnType<typeof makeApp>>, token?: string) {
+  return app.inject({
+    method: "GET",
+    url: "/probe",
+    headers: token ? { authorization: `Bearer ${token}` } : {},
+  });
+}
+
+function expectNoAuth() {
+  expect(seen.auth).toBeUndefined();
+  expect(seen.tenant).toBeUndefined();
+}
+
+const student: UserRow = { id: "u1", role: "STUDENT", institutionId: "inst-1" };
+const activeMembership = (over: Partial<MembershipRow> = {}): MembershipRow => ({
+  id: "m1",
+  membershipStatus: "ACTIVE",
+  permissionsVersion: 1,
+  roles: membershipRoles("STUDENT"),
+  ...over,
+});
+
 describe("authenticate pipeline", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     mocked.session.update.mockResolvedValue({});
   });
 
   it("SUPER_ADMIN branch: platform permissions, membershipId null, tenant undefined", async () => {
     const app = await makeApp();
-    mocked.user.findUnique.mockResolvedValue({
-      id: "u-super",
-      role: "SUPER_ADMIN",
-      institutionId: "inst-platform",
-      accountStatus: "ACTIVE",
-      institution: { status: "ACTIVE" },
-    });
-
-    const token = sign(app, {
-      userId: "u-super",
-      membershipId: null,
-      institutionId: "inst-platform",
-      roles: ["SUPER_ADMIN"],
-      permissions: [],
-      permissionsVersion: null,
-      role: "SUPER_ADMIN",
-    });
-
-    const res = await app.inject({ method: "GET", url: "/probe", headers: { authorization: `Bearer ${token}` } });
+    mockDb({ id: "u-super", role: "SUPER_ADMIN", institutionId: "inst-platform" }, null);
+    const token = sign(
+      app,
+      claims({
+        userId: "u-super",
+        membershipId: null,
+        institutionId: "inst-platform",
+        roles: ["SUPER_ADMIN"],
+        permissions: [],
+        permissionsVersion: null,
+        role: "SUPER_ADMIN",
+        jti: "jti-s",
+      }),
+    );
+    mocked.session.findFirst.mockResolvedValue({ id: "s", expiresAt: new Date(), lastActiveAt: new Date() });
+    const res = await get(app, token);
     expect(res.statusCode).toBe(200);
     const body = res.json();
-
     expect(body.auth.membershipId).toBeNull();
     expect(body.auth.permissionsVersion).toBeNull();
+    expect(body.auth.departmentScope).toBeNull();
+    expect(body.auth.institutionId).toBe("inst-platform");
     expect(body.auth.roles).toEqual(["SUPER_ADMIN"]);
-    expect(body.auth.permissions).toEqual([...new Set(ROLE_PERMISSIONS.SUPER_ADMIN)].sort());
+    expect(body.auth.permissions).toEqual(sortedPerms("SUPER_ADMIN"));
     // tenant MUST be left unset for a super admin
     expect(body.tenant).toBeNull();
-    // membership is never loaded for SUPER_ADMIN
-    expect(mocked.institutionMembership.findUnique).not.toHaveBeenCalled();
+    expect(body.user.role).toBe("SUPER_ADMIN");
+    expect(body.user.jti).toBe("jti-s");
   });
 
   it("membership branch: resolves roles/permissions and sets tenant", async () => {
     const app = await makeApp();
-    mocked.user.findUnique.mockResolvedValue({
-      id: "u-hod",
-      role: "HOD",
-      institutionId: "inst-1",
-      accountStatus: "ACTIVE",
-      institution: { status: "ACTIVE" },
-    });
-    mocked.institutionMembership.findUnique.mockResolvedValue({
+    mockDb({ id: "u-hod", role: "HOD", institutionId: "inst-1" }, activeMembership({
       id: "mbr-1",
-      membershipStatus: "ACTIVE",
       permissionsVersion: 3,
       roles: membershipRoles("HOD"),
-    });
-
-    const token = sign(app, {
-      userId: "u-hod",
-      membershipId: "mbr-1",
-      institutionId: "inst-1",
-      roles: ["HOD"],
-      permissions: [...new Set(ROLE_PERMISSIONS.HOD)].sort(),
-      permissionsVersion: 3, // matches DB → fast path, token set used
-      role: "HOD",
-    });
-
-    const res = await app.inject({ method: "GET", url: "/probe", headers: { authorization: `Bearer ${token}` } });
+    }));
+    const token = sign(
+      app,
+      claims({ userId: "u-hod", membershipId: "mbr-1", roles: ["HOD"], permissions: sortedPerms("HOD"), permissionsVersion: 3, role: "HOD" }),
+    );
+    const res = await get(app, token);
     expect(res.statusCode).toBe(200);
     const body = res.json();
-
     expect(body.auth.membershipId).toBe("mbr-1");
     expect(body.auth.institutionId).toBe("inst-1");
     expect(body.auth.roles).toEqual(["HOD"]);
-    expect(body.auth.permissions).toEqual([...new Set(ROLE_PERMISSIONS.HOD)].sort());
+    expect(body.auth.permissions).toEqual(sortedPerms("HOD"));
     expect(body.tenant).toEqual({ institutionId: "inst-1" });
     expect(body.legacyRole).toBe("HOD");
+    expect(res.headers["x-session-stale"]).toBeUndefined();
   });
 
-  it("permissionsVersion mismatch: re-resolves from DB to a set identical to the login-time set", async () => {
+  it("missing or invalid JWT -> 401 Unauthorized, no DB read", async () => {
     const app = await makeApp();
-    mocked.user.findUnique.mockResolvedValue({
-      id: "u-admin",
-      role: "ADMIN",
-      institutionId: "inst-1",
-      accountStatus: "ACTIVE",
-      institution: { status: "ACTIVE" },
+    for (const token of [undefined, "not-a-jwt"]) {
+      const res = await get(app, token);
+      expect(res.statusCode).toBe(401);
+      expect(res.json()).toEqual({ error: "Unauthorized" });
+      expectNoAuth();
+    }
+    expect(mocked.session.findFirst).not.toHaveBeenCalled();
+    expect(mocked.user.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("jti present and session revoked/missing -> 401, no user or membership read", async () => {
+    const app = await makeApp();
+    mocked.session.findFirst.mockResolvedValue(null);
+    const res = await get(app, sign(app, claims({ jti: "j1" })));
+    expect(res.statusCode).toBe(401);
+    expect(res.json()).toEqual({ error: "Session revoked or expired" });
+    expectNoAuth();
+    expect(mocked.session.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { jti: "j1", revoked: false } }),
+    );
+    expect(mocked.user.findUnique).not.toHaveBeenCalled();
+    expect(mocked.institutionMembership.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("expiresAt is selected but not compared to now (pinned as-is)", async () => {
+    const app = await makeApp();
+    mockDb(student, activeMembership());
+    mocked.session.findFirst.mockResolvedValue({
+      id: "s",
+      expiresAt: new Date(Date.now() - 86_400_000),
+      lastActiveAt: new Date(),
     });
-    mocked.institutionMembership.findUnique.mockResolvedValue({
-      id: "mbr-2",
-      membershipStatus: "ACTIVE",
-      permissionsVersion: 5, // DB is ahead of the token
+    const res = await get(app, sign(app, claims({ jti: "j1" })));
+    expect(res.statusCode).toBe(200);
+  });
+
+  it("token without jti skips the session check", async () => {
+    const app = await makeApp();
+    mockDb(student, activeMembership());
+    const res = await get(app, sign(app, claims()));
+    expect(res.statusCode).toBe(200);
+    expect(mocked.session.findFirst).not.toHaveBeenCalled();
+    expect(mocked.session.update).not.toHaveBeenCalled();
+  });
+
+  it("user missing -> 401 Unauthorized", async () => {
+    const app = await makeApp();
+    mockDb(null);
+    const res = await get(app, sign(app, claims()));
+    expect(res.statusCode).toBe(401);
+    expect(res.json()).toEqual({ error: "Unauthorized" });
+    expectNoAuth();
+  });
+
+  it("accountStatus not ACTIVE -> 401 Unauthorized", async () => {
+    const app = await makeApp();
+    mockDb({ ...student, accountStatus: "SUSPENDED" }, activeMembership());
+    const res = await get(app, sign(app, claims()));
+    expect(res.statusCode).toBe(401);
+    expect(res.json()).toEqual({ error: "Unauthorized" });
+    expectNoAuth();
+  });
+
+  it("institution not ACTIVE -> 403 Institution is suspended", async () => {
+    const app = await makeApp();
+    mockDb({ ...student, institutionStatus: "SUSPENDED" }, activeMembership());
+    const res = await get(app, sign(app, claims()));
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toEqual({ error: "Institution is suspended" });
+    expectNoAuth();
+  });
+
+  it("institution suspended also blocks SUPER_ADMIN", async () => {
+    const app = await makeApp();
+    mockDb({ id: "u-super", role: "SUPER_ADMIN", institutionId: "p", institutionStatus: "SUSPENDED" }, null);
+    const res = await get(app, sign(app, claims({ userId: "u-super", role: "SUPER_ADMIN" })));
+    expect(res.statusCode).toBe(403);
+    expectNoAuth();
+  });
+
+  it("missing membership for a non-superadmin -> 401 Unauthorized", async () => {
+    const app = await makeApp();
+    mockDb(student, null);
+    const res = await get(app, sign(app, claims()));
+    expect(res.statusCode).toBe(401);
+    expect(res.json()).toEqual({ error: "Unauthorized" });
+    expectNoAuth();
+  });
+
+  it("suspended membership -> 403 Membership suspended", async () => {
+    const app = await makeApp();
+    mockDb(student, activeMembership({ membershipStatus: "SUSPENDED" }));
+    const res = await get(app, sign(app, claims()));
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toEqual({ error: "Membership suspended" });
+    expectNoAuth();
+  });
+
+  it("membership load DB error -> 500 fail-closed, no auth attached", async () => {
+    const app = await makeApp();
+    mockDb(student, new Error("db down"));
+    const res = await get(app, sign(app, claims()));
+    expect(res.statusCode).toBe(500);
+    expectNoAuth();
+  });
+
+  it("permissionsVersion equal: token permissions used, no x-session-stale header", async () => {
+    const app = await makeApp();
+    mockDb(student, activeMembership({ permissionsVersion: 7 }));
+    const res = await get(app, sign(app, claims({ permissions: ["token.only"], permissionsVersion: 7 })));
+    expect(res.statusCode).toBe(200);
+    expect(res.json().auth.permissions).toEqual(["token.only"]);
+    expect(res.headers["x-session-stale"]).toBeUndefined();
+  });
+
+  it("permissionsVersion mismatch: header set, permissions re-resolved from DB roles", async () => {
+    const app = await makeApp();
+    mockDb({ id: "u1", role: "ADMIN", institutionId: "inst-1" }, activeMembership({
+      permissionsVersion: 5,
       roles: membershipRoles("ADMIN"),
-    });
-
-    // Token signed with a STALE set + old version.
-    const token = sign(app, {
-      userId: "u-admin",
-      membershipId: "mbr-2",
-      institutionId: "inst-1",
-      roles: ["ADMIN"],
-      permissions: ["stale.key"],
-      permissionsVersion: 4,
-      role: "ADMIN",
-    });
-
-    const res = await app.inject({ method: "GET", url: "/probe", headers: { authorization: `Bearer ${token}` } });
+    }));
+    const res = await get(app, sign(app, claims({ role: "ADMIN", permissions: ["stale.key"], permissionsVersion: 4 })));
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["x-session-stale"]).toBe("1");
     const body = res.json();
-
-    // Re-resolved set must equal what login would have produced for ADMIN,
-    // byte-for-byte — NOT the stale token set.
-    const expected = [...new Set(ROLE_PERMISSIONS.ADMIN)].sort();
-    expect(body.auth.permissions).toEqual(expected);
+    expect(body.auth.permissions).toEqual(sortedPerms("ADMIN"));
     expect(body.auth.permissions).not.toContain("stale.key");
     expect(body.auth.permissionsVersion).toBe(5);
   });
 
-  it("missing membership for a non-superadmin → 401", async () => {
+  it("stale token with null version vs numeric DB version re-resolves", async () => {
     const app = await makeApp();
-    mocked.user.findUnique.mockResolvedValue({
-      id: "u-x",
-      role: "STUDENT",
-      institutionId: "inst-1",
-      accountStatus: "ACTIVE",
-      institution: { status: "ACTIVE" },
-    });
-    mocked.institutionMembership.findUnique.mockResolvedValue(null);
-
-    const token = sign(app, {
-      userId: "u-x",
-      membershipId: null,
-      institutionId: "inst-1",
-      roles: [],
-      permissions: [],
-      permissionsVersion: null,
-      role: "STUDENT",
-    });
-
-    const res = await app.inject({ method: "GET", url: "/probe", headers: { authorization: `Bearer ${token}` } });
-    expect(res.statusCode).toBe(401);
+    mockDb(student, activeMembership({ permissionsVersion: 0 }));
+    const res = await get(app, sign(app, claims({ permissions: ["stale.key"], permissionsVersion: null })));
+    expect(res.headers["x-session-stale"]).toBe("1");
+    expect(res.json().auth.permissions).toEqual(sortedPerms("STUDENT"));
   });
 
-  it("suspended membership → 403 Membership suspended", async () => {
+  it("resolvePermissions throwing -> 500, never falls back to token permissions", async () => {
     const app = await makeApp();
-    mocked.user.findUnique.mockResolvedValue({
-      id: "u-s",
-      role: "STUDENT",
-      institutionId: "inst-1",
-      accountStatus: "ACTIVE",
-      institution: { status: "ACTIVE" },
-    });
-    mocked.institutionMembership.findUnique.mockResolvedValue({
-      id: "mbr-3",
-      membershipStatus: "SUSPENDED",
-      permissionsVersion: 0,
-      roles: membershipRoles("STUDENT"),
-    });
-
-    const token = sign(app, {
-      userId: "u-s",
-      membershipId: "mbr-3",
-      institutionId: "inst-1",
-      roles: ["STUDENT"],
-      permissions: [],
-      permissionsVersion: 0,
-      role: "STUDENT",
-    });
-
-    const res = await app.inject({ method: "GET", url: "/probe", headers: { authorization: `Bearer ${token}` } });
-    expect(res.statusCode).toBe(403);
-    expect(res.json()).toEqual({ error: "Membership suspended" });
-  });
-
-  it("membership load DB error → 500 fail-closed, no auth attached", async () => {
-    const app = await makeApp();
-    mocked.user.findUnique.mockResolvedValue({
-      id: "u-e",
-      role: "STUDENT",
-      institutionId: "inst-1",
-      accountStatus: "ACTIVE",
-      institution: { status: "ACTIVE" },
-    });
-    mocked.institutionMembership.findUnique.mockRejectedValue(new Error("db down"));
-
-    const token = sign(app, {
-      userId: "u-e",
-      membershipId: null,
-      institutionId: "inst-1",
-      roles: [],
-      permissions: [],
-      permissionsVersion: null,
-      role: "STUDENT",
-    });
-
-    const res = await app.inject({ method: "GET", url: "/probe", headers: { authorization: `Bearer ${token}` } });
+    // A role whose permissions is not iterable makes resolvePermissions throw.
+    mockDb(student, activeMembership({
+      permissionsVersion: 2,
+      roles: [{ role: { key: "STUDENT", permissions: null } }] as any,
+    }));
+    const res = await get(app, sign(app, claims({ permissions: ["token.only"], permissionsVersion: 1 })));
     expect(res.statusCode).toBe(500);
+    expect(res.json()).toEqual({ error: "Internal Server Error" });
+    expectNoAuth();
+  });
+
+  it("role keys are de-duplicated and sorted", async () => {
+    const app = await makeApp();
+    mockDb(student, activeMembership({ roles: membershipRoles("STUDENT", "HOD", "STUDENT") }));
+    const res = await get(app, sign(app, claims()));
+    expect(res.json().auth.roles).toEqual(["HOD", "STUDENT"]);
+  });
+
+  it("departmentScope is passed through", async () => {
+    const app = await makeApp();
+    mockDb(student, activeMembership({ departmentScope: "dept-9" }));
+    const res = await get(app, sign(app, claims()));
+    expect(res.json().auth.departmentScope).toBe("dept-9");
+  });
+
+  it("request.user keeps the legacy role and jti, and takes ids from the DB", async () => {
+    const app = await makeApp();
+    mockDb(student, activeMembership({ id: "m-db", permissionsVersion: 1 }));
+    mocked.session.findFirst.mockResolvedValue({ id: "s", expiresAt: new Date(), lastActiveAt: new Date() });
+    const res = await get(app, sign(app, claims({ membershipId: "m-forged", jti: "j9" })));
+    const user = res.json().user;
+    expect(user.role).toBe("STUDENT");
+    expect(user.jti).toBe("j9");
+    expect(user.membershipId).toBe("m-db");
+    expect(user.institutionId).toBe("inst-1");
+  });
+
+  it("GUARDIAN goes through the normal membership branch", async () => {
+    const app = await makeApp();
+    mockDb({ id: "u1", role: "GUARDIAN", institutionId: "inst-1" }, activeMembership({
+      roles: membershipRoles("GUARDIAN"),
+    }));
+    const res = await get(app, sign(app, claims({ role: "GUARDIAN", roles: ["GUARDIAN"], permissions: sortedPerms("GUARDIAN") })));
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.legacyRole).toBe("GUARDIAN");
+    expect(body.auth.membershipId).toBe("m1");
+    expect(body.auth.roles).toEqual(["GUARDIAN"]);
+    expect(body.tenant).toEqual({ institutionId: "inst-1" });
   });
 
   describe("lastActiveAt throttle", () => {
-    const superUser = {
-      id: "u-super",
-      role: "SUPER_ADMIN",
-      institutionId: "inst-platform",
-      accountStatus: "ACTIVE",
-      institution: { status: "ACTIVE" },
-    };
-    const claims = {
+    const superUser: UserRow = { id: "u-super", role: "SUPER_ADMIN", institutionId: "inst-platform" };
+    const superClaims = {
       userId: "u-super",
       membershipId: null,
       institutionId: "inst-platform",
@@ -267,16 +405,16 @@ describe("authenticate pipeline", () => {
       role: "SUPER_ADMIN",
       jti: "jti-1",
     };
+
     async function call(ageMs: number) {
       const app = await makeApp();
-      mocked.user.findUnique.mockResolvedValue(superUser);
+      mockDb(superUser, null);
       mocked.session.findFirst.mockResolvedValue({
         id: "s1",
         expiresAt: new Date(Date.now() + 3_600_000),
         lastActiveAt: new Date(Date.now() - ageMs),
       });
-      const token = sign(app, claims);
-      return app.inject({ method: "GET", url: "/probe", headers: { authorization: `Bearer ${token}` } });
+      return get(app, sign(app, superClaims));
     }
 
     it("does not write when lastActiveAt is recent (30s)", async () => {
@@ -294,8 +432,7 @@ describe("authenticate pipeline", () => {
     it("still returns 401 for a missing session and does not write", async () => {
       const app = await makeApp();
       mocked.session.findFirst.mockResolvedValue(null);
-      const token = sign(app, claims);
-      const res = await app.inject({ method: "GET", url: "/probe", headers: { authorization: `Bearer ${token}` } });
+      const res = await get(app, sign(app, superClaims));
       expect(res.statusCode).toBe(401);
       expect(res.json()).toEqual({ error: "Session revoked or expired" });
       expect(mocked.session.update).not.toHaveBeenCalled();
