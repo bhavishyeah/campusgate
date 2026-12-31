@@ -172,6 +172,30 @@ describe("publishNotice", () => {
     expect(s.calls).toBeLessThan(150);
   });
 
+  it("opens one transaction before fan-out (lease hold, read and snapshot together): 1 + (1 chunk + 1 empty check) + 1 final", async () => {
+    const s = makeState();
+    m.audience = ids(3);
+    const deps = makeDeps(s);
+    const real = deps.withTenant!;
+    let txs = 0;
+    deps.withTenant = (async (inst: string, fn: any) => (txs++, real(inst, fn))) as any;
+    expect(await publishNotice("i", "n1", TOKEN, deps)).toBe("published");
+    expect(txs).toBe(4); // was 5 before the merge
+  });
+  it("a resumed publish (snapshot already taken) still holds the lease in its single pre-fan-out transaction", async () => {
+    const s = makeState({ snapshotAt: new Date("2029-01-01T00:00:00Z"), publishClaimedAt: null });
+    m.audience = ids(3);
+    s.recipients = ids(3).map((userId, i) => ({ id: `r${i}`, notificationId: null, readAt: null, institutionId: "i", noticeId: "n1", userId }));
+    expect(await publishNotice("i", "n1", TOKEN, makeDeps(s))).toBe("published");
+    expect(s.recipients).toHaveLength(3); // no second snapshot
+  });
+  it("a worker without the lease token stops before reading or snapshotting anything", async () => {
+    const s = makeState({ publishClaimToken: "someone-else" });
+    m.audience = ids(3);
+    expect(await publishNotice("i", "n1", TOKEN, makeDeps(s))).toBe("lost_lease");
+    expect(s.recipients).toHaveLength(0);
+    expect(s.notified).toHaveLength(0);
+  });
   it("refuses 20,001 recipients: back to DRAFT, nothing written or sent", async () => {
     const s = makeState();
     m.audience = ids(20_001);

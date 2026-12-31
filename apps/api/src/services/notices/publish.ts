@@ -93,86 +93,86 @@ export async function publishNotice(
 ): Promise<PublishOutcome> {
   const deps: PublishDeps = { ...defaultDeps, ...overrides };
 
-  const notice = await deps.withTenant(institutionId, async (tx) => {
-    if (!(await holdLease(tx, noticeId, token, deps.now()))) return null;
-    return tx.notice.findFirst({ where: { id: noticeId, institutionId } });
+  // One transaction for the lease hold, the notice read and (first run only) the audience
+  // snapshot. The lease guard (updateMany on token + PUBLISHING) is the first write and
+  // the snapshot write is guarded again; a lost lease rolls everything back.
+  const staged = await deps.withTenant(institutionId, async (tx) => {
+    if (!(await holdLease(tx, noticeId, token, deps.now()))) return { kind: "lost" as const };
+    const notice = await tx.notice.findFirst({ where: { id: noticeId, institutionId } });
+    if (!notice) return { kind: "lost" as const };
+    if (notice.snapshotAt) return { kind: "ok" as const, notice };
+
+
+    const fail = async (reason: string, result: "DENIED" | "ERROR") => {
+      const r = await tx.notice.updateMany({
+        where: { id: noticeId, publishClaimToken: token, status: "PUBLISHING" },
+        data: { status: "DRAFT", failureReason: reason, publishClaimToken: null, publishClaimedAt: null },
+      });
+      if (r.count !== 1) return { kind: "lost" as const };
+      await deps.notifyUsers(
+        institutionId,
+        [notice.postedByUserId],
+        {
+          title: "Notice not published",
+          body: `"${notice.title.slice(0, 80)}" was returned to drafts: ${reason}`,
+          type: "system.notice_publish_failed",
+          data: { noticeId },
+        },
+        tx,
+        { category: "SYSTEM", push: false },
+      );
+      await deps.audit(
+        {
+          action: "notices.notice.publish_failed",
+          result,
+          actorUserId: notice.postedByUserId,
+          actorRoleKey: notice.posterRoleKey,
+          institutionId,
+          resourceType: "Notice",
+          resourceId: noticeId,
+          metadata: { reason },
+        },
+        tx,
+      );
+      return { kind: "draft" as const };
+    };
+
+    if (notice.expiresAt && notice.expiresAt.getTime() <= deps.now().getTime()) {
+      return fail("Expired before publishing", "ERROR");
+    }
+    const permissions = await deps.loadPosterPermissions(notice.postedByUserId, institutionId);
+    if (!permissions) return fail("The poster account is no longer active", "DENIED");
+    const audience = noticeAudienceSchema.safeParse(notice.audience);
+    if (!audience.success) return fail("Stored audience is invalid", "ERROR");
+    const scope = await loadPosterScope(tx, { userId: notice.postedByUserId, institutionId, permissions });
+    const check = await assertAudienceInScope(tx, institutionId, scope, audience.data, notice.priority);
+    if (!check.ok) return fail(`Posting scope lost: ${check.message}`, "DENIED");
+
+    const userIds = await resolveAudience(tx, institutionId, audience.data);
+    if (userIds.length === 0) return fail("Audience has no recipients", "ERROR");
+    if (userIds.length > NOTICE_MAX_AUDIENCE) {
+      return fail(`Audience exceeds ${NOTICE_MAX_AUDIENCE.toLocaleString("en-US")} recipients`, "ERROR");
+    }
+
+    for (let i = 0; i < userIds.length; i += SNAPSHOT_CHUNK) {
+      await tx.noticeRecipient.createMany({
+        data: userIds.slice(i, i + SNAPSHOT_CHUNK).map((userId) => ({ institutionId, noticeId, userId })),
+      });
+    }
+    const now = deps.now();
+    const upd = await tx.notice.updateMany({
+      where: { id: noticeId, publishClaimToken: token, status: "PUBLISHING" },
+      data: { snapshotAt: now, publishedAt: now, recipientCount: userIds.length },
+    });
+    if (upd.count !== 1) throw new Error("notice lease lost during snapshot"); // rolls the snapshot back
+    return { kind: "ok" as const, notice };
   });
-  if (!notice) {
+  if (staged.kind === "lost") {
     deps.log.debug?.({ noticeId }, "notices.publish: lease not held");
     return "lost_lease";
   }
-
-  if (!notice.snapshotAt) {
-    const snap = await deps.withTenant(institutionId, async (tx) => {
-      if (!(await holdLease(tx, noticeId, token, deps.now()))) return { kind: "lost" as const };
-
-      const fail = async (reason: string, result: "DENIED" | "ERROR") => {
-        const r = await tx.notice.updateMany({
-          where: { id: noticeId, publishClaimToken: token, status: "PUBLISHING" },
-          data: { status: "DRAFT", failureReason: reason, publishClaimToken: null, publishClaimedAt: null },
-        });
-        if (r.count !== 1) return { kind: "lost" as const };
-        await deps.notifyUsers(
-          institutionId,
-          [notice.postedByUserId],
-          {
-            title: "Notice not published",
-            body: `"${notice.title.slice(0, 80)}" was returned to drafts: ${reason}`,
-            type: "system.notice_publish_failed",
-            data: { noticeId },
-          },
-          tx,
-          { category: "SYSTEM", push: false },
-        );
-        await deps.audit(
-          {
-            action: "notices.notice.publish_failed",
-            result,
-            actorUserId: notice.postedByUserId,
-            actorRoleKey: notice.posterRoleKey,
-            institutionId,
-            resourceType: "Notice",
-            resourceId: noticeId,
-            metadata: { reason },
-          },
-          tx,
-        );
-        return { kind: "draft" as const };
-      };
-
-      if (notice.expiresAt && notice.expiresAt.getTime() <= deps.now().getTime()) {
-        return fail("Expired before publishing", "ERROR");
-      }
-      const permissions = await deps.loadPosterPermissions(notice.postedByUserId, institutionId);
-      if (!permissions) return fail("The poster account is no longer active", "DENIED");
-      const audience = noticeAudienceSchema.safeParse(notice.audience);
-      if (!audience.success) return fail("Stored audience is invalid", "ERROR");
-      const scope = await loadPosterScope(tx, { userId: notice.postedByUserId, institutionId, permissions });
-      const check = await assertAudienceInScope(tx, institutionId, scope, audience.data, notice.priority);
-      if (!check.ok) return fail(`Posting scope lost: ${check.message}`, "DENIED");
-
-      const userIds = await resolveAudience(tx, institutionId, audience.data);
-      if (userIds.length === 0) return fail("Audience has no recipients", "ERROR");
-      if (userIds.length > NOTICE_MAX_AUDIENCE) {
-        return fail(`Audience exceeds ${NOTICE_MAX_AUDIENCE.toLocaleString("en-US")} recipients`, "ERROR");
-      }
-
-      for (let i = 0; i < userIds.length; i += SNAPSHOT_CHUNK) {
-        await tx.noticeRecipient.createMany({
-          data: userIds.slice(i, i + SNAPSHOT_CHUNK).map((userId) => ({ institutionId, noticeId, userId })),
-        });
-      }
-      const now = deps.now();
-      const upd = await tx.notice.updateMany({
-        where: { id: noticeId, publishClaimToken: token, status: "PUBLISHING" },
-        data: { snapshotAt: now, publishedAt: now, recipientCount: userIds.length },
-      });
-      if (upd.count !== 1) throw new Error("notice lease lost during snapshot"); // rolls the snapshot back
-      return { kind: "ok" as const };
-    });
-    if (snap.kind === "lost") return "lost_lease";
-    if (snap.kind === "draft") return "returned_to_draft";
-  }
+  if (staged.kind === "draft") return "returned_to_draft";
+  const notice = staged.notice;
 
   const { type, opts } = noticeNotifyOptions(noticeId, notice.priority, notice.title, notice.body, async (events: DeliveryEvent[]) => {
     const pushed = events.filter((e) => e.result === "pushed").map((e) => e.userId);
