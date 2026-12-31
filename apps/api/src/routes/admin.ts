@@ -61,56 +61,59 @@ export async function adminRoutes(app: FastifyInstance) {
 
     const today = new Date(new Date().setHours(0, 0, 0, 0));
 
-    const [
-      totalStudents,
-      totalHods,
-      totalGuards,
-      totalGates,
-      todayExits,
-      todayReturns,
-      currentlyOutside,
-      pendingApprovals,
-      pendingRegistrations,
-    ] = await withTenant(institutionId, (tx) =>
-      Promise.all([
-        tx.user.count({ where: { institutionId, role: "STUDENT", accountStatus: "ACTIVE" } }),
-        tx.user.count({ where: { institutionId, role: "HOD", accountStatus: "ACTIVE" } }),
-        tx.user.count({ where: { institutionId, role: "GUARD", accountStatus: "ACTIVE" } }),
-        tx.gate.count({ where: { institutionId, isActive: true } }),
-        tx.gateEvent.count({
-          where: {
-            eventType: "EXIT",
-            timestamp: { gte: today },
-            pass: { student: { user: { institutionId } } },
-          },
-        }),
-        tx.gateEvent.count({
-          where: {
-            eventType: "RETURN",
-            timestamp: { gte: today },
-            pass: { student: { user: { institutionId } } },
-          },
-        }),
-        tx.gatePass.count({
-          where: { status: "OUTSIDE", student: { user: { institutionId } } },
-        }),
-        tx.gatePass.count({
-          where: { status: "PENDING", student: { user: { institutionId } } },
-        }),
-        tx.user.count({ where: { institutionId, accountStatus: "PENDING_APPROVAL" } }),
-      ]),
+    // One statement instead of nine. Every count keeps the same institution scope as
+    // the former Prisma `where`: users/gates by their own institutionId, gate events and
+    // passes through student -> user -> institutionId. count() is cast to int so the
+    // response stays plain numbers (bigint would arrive as BigInt).
+    const [row] = await withTenant(institutionId, (tx) =>
+      tx.$queryRaw<
+        Array<{
+          totalStudents: number;
+          totalHods: number;
+          totalGuards: number;
+          totalGates: number;
+          todayExits: number;
+          todayReturns: number;
+          currentlyOutside: number;
+          pendingApprovals: number;
+          pendingRegistrations: number;
+        }>
+      >`SELECT
+          (SELECT count(*)::int FROM "users" WHERE "institutionId" = ${institutionId} AND "role" = 'STUDENT'::"UserRole" AND "accountStatus" = 'ACTIVE'::"AccountStatus") AS "totalStudents",
+          (SELECT count(*)::int FROM "users" WHERE "institutionId" = ${institutionId} AND "role" = 'HOD'::"UserRole" AND "accountStatus" = 'ACTIVE'::"AccountStatus") AS "totalHods",
+          (SELECT count(*)::int FROM "users" WHERE "institutionId" = ${institutionId} AND "role" = 'GUARD'::"UserRole" AND "accountStatus" = 'ACTIVE'::"AccountStatus") AS "totalGuards",
+          (SELECT count(*)::int FROM "gates" WHERE "institutionId" = ${institutionId} AND "isActive" = true) AS "totalGates",
+          (SELECT count(*)::int FROM "gate_events" ge
+             JOIN "gate_passes" gp ON gp."id" = ge."passId"
+             JOIN "student_profiles" sp ON sp."id" = gp."studentId"
+             JOIN "users" u ON u."id" = sp."userId"
+             WHERE ge."eventType" = 'EXIT'::"GateEventType" AND ge."timestamp" >= ${today} AND u."institutionId" = ${institutionId}) AS "todayExits",
+          (SELECT count(*)::int FROM "gate_events" ge
+             JOIN "gate_passes" gp ON gp."id" = ge."passId"
+             JOIN "student_profiles" sp ON sp."id" = gp."studentId"
+             JOIN "users" u ON u."id" = sp."userId"
+             WHERE ge."eventType" = 'RETURN'::"GateEventType" AND ge."timestamp" >= ${today} AND u."institutionId" = ${institutionId}) AS "todayReturns",
+          (SELECT count(*)::int FROM "gate_passes" gp
+             JOIN "student_profiles" sp ON sp."id" = gp."studentId"
+             JOIN "users" u ON u."id" = sp."userId"
+             WHERE gp."status" = 'OUTSIDE'::"PassStatus" AND u."institutionId" = ${institutionId}) AS "currentlyOutside",
+          (SELECT count(*)::int FROM "gate_passes" gp
+             JOIN "student_profiles" sp ON sp."id" = gp."studentId"
+             JOIN "users" u ON u."id" = sp."userId"
+             WHERE gp."status" = 'PENDING'::"PassStatus" AND u."institutionId" = ${institutionId}) AS "pendingApprovals",
+          (SELECT count(*)::int FROM "users" WHERE "institutionId" = ${institutionId} AND "accountStatus" = 'PENDING_APPROVAL'::"AccountStatus") AS "pendingRegistrations"`,
     );
 
     return reply.send({
-      totalStudents,
-      totalHods,
-      totalGuards,
-      totalGates,
-      todayExits,
-      todayReturns,
-      currentlyOutside,
-      pendingApprovals,
-      pendingRegistrations,
+      totalStudents: row.totalStudents,
+      totalHods: row.totalHods,
+      totalGuards: row.totalGuards,
+      totalGates: row.totalGates,
+      todayExits: row.todayExits,
+      todayReturns: row.todayReturns,
+      currentlyOutside: row.currentlyOutside,
+      pendingApprovals: row.pendingApprovals,
+      pendingRegistrations: row.pendingRegistrations,
     });
   });
 
