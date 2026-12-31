@@ -44,4 +44,5 @@ export const LIVE_DB_SUITES = [
   'src/**/storage.smoke.integration.test.ts',
   'src/**/account-lifecycle.integration.test.ts',
   'src/**/push-subscriptions.integration.test.ts',
+  'src/**/db-latency-statements.integration.test.ts',
 ];
